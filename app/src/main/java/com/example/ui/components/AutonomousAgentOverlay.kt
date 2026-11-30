@@ -166,7 +166,9 @@ fun StartPageAutonomousAiCard(
 
                     TextButton(
                         onClick = onOpenFullAiChat,
-                        modifier = Modifier.minimumInteractiveComponentSize(),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("gemini_chat_fab"),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.AutoAwesome,

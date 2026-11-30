@@ -628,6 +628,13 @@ class ExampleUnitTest {
         assertEquals(com.example.browser.AgentActionType.SEARCH_WEB, searchCmd?.action)
         assertEquals("বাংলা খবর", searchCmd?.urlOrQuery)
 
+        val ytBanglaSearch = com.example.browser.AutonomousAgentEngine.tryPlanDirectDeviceFallbackStep(
+            "YouTube এ বাংলা নতুন গান সার্চ করে খোলো",
+            obs,
+        )
+        assertEquals(com.example.browser.AgentActionType.OPEN_URL, ytBanglaSearch?.action)
+        assertTrue(ytBanglaSearch?.urlOrQuery?.startsWith("https://m.youtube.com/results?search_query=") == true)
+
         val openEnded = com.example.browser.AutonomousAgentEngine.tryPlanDirectDeviceFallbackStep(
             "এই ওয়েবপেজটি পড়ে বিস্তারিত সারাংশ বলো",
             obs,
@@ -643,6 +650,13 @@ class ExampleUnitTest {
         assertTrue(GeminiShieldRepository.isInvalidApiKeyError(invalidKeyErr))
         assertTrue(GeminiShieldRepository.requiresUserAiConnectionAction(invalidKeyErr))
         assertFalse(GeminiShieldRepository.isTransientHighDemandError(invalidKeyErr))
+
+        val uninitErr = IllegalStateException(
+            "Default FirebaseApp is not initialized in this process com.aistudio.onionshield.kxrqzm. Make sure to call FirebaseApp.initializeApp(Context) first.",
+        )
+        assertTrue(GeminiShieldRepository.isFirebaseInitOrConfigError(uninitErr))
+        assertTrue(GeminiShieldRepository.requiresUserAiConnectionAction(uninitErr))
+        assertFalse(GeminiShieldRepository.isTransientHighDemandError(uninitErr))
     }
 
     @Test

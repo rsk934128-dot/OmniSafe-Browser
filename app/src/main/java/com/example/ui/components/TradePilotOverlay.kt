@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -202,6 +204,7 @@ fun WebOverlayAiControls(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TradePilotHudCard(
     tradePilot: TradePilotUiState,
@@ -357,15 +360,14 @@ fun TradePilotHudCard(
             }
 
             // Win/Loss Scoreboard & Self-Learning Stage Strip
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    modifier = Modifier.weight(1f),
                 ) {
                     Surface(
                         shape = RoundedCornerShape(6.dp),
@@ -400,7 +402,7 @@ fun TradePilotHudCard(
                         )
                     }
                     Text(
-                        text = "• ${learning.maturityStageLabel}",
+                        text = learning.maturityStageLabel,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -437,6 +439,7 @@ fun TradePilotHudCard(
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = accentColor,
+                                maxLines = 1,
                             )
                         }
                     }
@@ -466,6 +469,7 @@ fun TradePilotHudCard(
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = accentColor,
+                                maxLines = 1,
                             )
                             Icon(
                                 imageVector = if (showLearningDrawer) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
@@ -948,10 +952,10 @@ fun TradePilotHudCard(
                 }
             }
 
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -977,7 +981,7 @@ fun TradePilotHudCard(
                                 selectedContainerColor = accentColor.copy(alpha = 0.22f),
                                 selectedLabelColor = accentColor,
                             ),
-                            modifier = Modifier.height(26.dp),
+                            modifier = Modifier.height(28.dp),
                         )
                     }
                 }
@@ -1009,13 +1013,14 @@ fun TradePilotHudCard(
                 } else {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
                             text = stringResource(R.string.trade_pilot_auto_pilot),
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
                         )
                         Switch(
                             checked = tradePilot.isAutoPilotRunning,

@@ -2697,6 +2697,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     "Saved Gemini API key is invalid or expired. Tap AI Key to update or switch to On-Device."
                 GeminiShieldRepository.isProjectFreeTierOrBillingError(e) ->
                     "Firebase project billing is unavailable. Switched to On-Device mode or tap AI Key."
+                GeminiShieldRepository.isFirebaseInitOrConfigError(e) ->
+                    "Firebase not active in this APK build. Use On-Device mode or tap AI Key."
                 needsSetup ->
                     "Installed APK needs a Personal Gemini Key (App Check HTTP 403). Tap AI Key or use On-Device."
                 isTimeout ->
@@ -3073,7 +3075,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        val localDecision = if (step == 1 && GeminiShieldRepository.requiresUserAiConnectionAction(e)) {
+                        val localDecision = if (step == 1 &&
+                            (GeminiShieldRepository.requiresUserAiConnectionAction(e) || GeminiShieldRepository.isTransientHighDemandError(e))
+                        ) {
                             AutonomousAgentEngine.tryPlanDirectDeviceFallbackStep(goal, observation)
                         } else {
                             null
@@ -3209,8 +3213,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 val friendlyMsg = when {
                     GeminiShieldRepository.isProjectFreeTierOrBillingError(e) ->
                         "Firebase project free tier is unavailable. Enable billing at aistudio.google.com/billing or tap Connect AI Key to use a Gemini API key."
+                    GeminiShieldRepository.isFirebaseInitOrConfigError(e) ->
+                        "Firebase is not initialized in this APK build. Tap Connect AI Key to run AI features directly with your Gemini API key."
                     needsSetup ->
-                        "Installed APK needs a Personal Gemini Key (App Check HTTP 403). Tap Key setup to connect."
+                        "Installed APK needs a Personal Gemini Key (App Check HTTP 403). Tap Connect AI Key to connect."
                     GeminiShieldRepository.isTransientHighDemandError(e) ->
                         "AI service is briefly busy. Please retry your task."
                     else ->

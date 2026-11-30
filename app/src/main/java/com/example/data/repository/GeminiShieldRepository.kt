@@ -13,6 +13,7 @@ import com.example.browser.TradeOutcome
 import com.example.browser.TradeOutcomeVerification
 import com.example.browser.TradeSignalDecision
 import com.example.security.UserGeminiKeyStore
+import com.example.security.ensureFirebaseAppInitialized
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
@@ -80,6 +81,11 @@ open class GeminiShieldRepository {
         val key = UserGeminiKeyStore.getApiKey(ctx) ?: return null
         val prefer = UserGeminiKeyStore.isPersonalKeyPreferred(ctx)
         return key to prefer
+    }
+
+    private fun ensureFirebaseReady() {
+        val ctx = appContext ?: return
+        ensureFirebaseAppInitialized(ctx)
     }
 
     private val chatModel by lazy {
@@ -193,6 +199,7 @@ open class GeminiShieldRepository {
             return@flow
         }
 
+        ensureFirebaseReady()
         val sdkHistory = buildSdkHistory(history)
         val fullPrompt = buildContextualPrompt(userPrompt, pageContext)
 
@@ -280,6 +287,7 @@ open class GeminiShieldRepository {
             )
         }
 
+        ensureFirebaseReady()
         val prompt = buildString {
             appendLine("Analyze this web page context for user privacy, phishing/scam signals, and security posture:")
             appendLine("URL: ${pageContext.url}")
@@ -357,6 +365,7 @@ open class GeminiShieldRepository {
             )
         }
 
+        ensureFirebaseReady()
         val primaryScaled = downscaleBitmapIfNeeded(screenshot, MAX_LIVE_FRAME_PX)
         val priorScaled = previousScreenshot?.let { downscaleBitmapIfNeeded(it, MAX_PRIOR_FRAME_PX) }
 
@@ -532,6 +541,7 @@ open class GeminiShieldRepository {
             )
         }
 
+        ensureFirebaseReady()
         val scaledBitmap = screenshot?.let { downscaleBitmapIfNeeded(it, MAX_PRIOR_FRAME_PX) }
         val prompt = AutonomousAgentEngine.buildAgentStepPrompt(
             userGoal = userGoal,
@@ -693,10 +703,25 @@ open class GeminiShieldRepository {
                 (combinedMsg.contains("invalid") || combinedMsg.contains("not valid") || combinedMsg.contains("expired") || combinedMsg.contains("unauthorized"))
         }
 
+        fun isFirebaseInitOrConfigError(error: Throwable): Boolean {
+            val combinedMsg = generateSequence(error) { it.cause }
+                .flatMap { err ->
+                    sequenceOf(
+                        err::class.java.simpleName.lowercase(),
+                        err.message?.lowercase().orEmpty(),
+                    )
+                }
+                .joinToString(" ")
+            return combinedMsg.contains("default firebaseapp is not initialized") ||
+                combinedMsg.contains("firebaseapp.initializeapp") ||
+                (combinedMsg.contains("firebaseapp") && combinedMsg.contains("not initialized"))
+        }
+
         fun requiresUserAiConnectionAction(error: Throwable): Boolean =
             isAppCheckOrAttestationError(error) ||
                 isProjectFreeTierOrBillingError(error) ||
-                isInvalidApiKeyError(error)
+                isInvalidApiKeyError(error) ||
+                isFirebaseInitOrConfigError(error)
 
         fun isTransientHighDemandError(error: Throwable): Boolean {
             if (error is TimeoutCancellationException || error is java.net.SocketTimeoutException) return true

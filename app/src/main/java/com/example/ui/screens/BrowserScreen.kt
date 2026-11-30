@@ -894,26 +894,6 @@ fun BrowserScreen(
                 }
             }
         },
-        floatingActionButton = {
-            if (uiState.securityConfig.aiAssistantEnabled &&
-                activeTab.isStartPage &&
-                fullscreenCustomView == null &&
-                !uiState.isOmniboxFocused
-            ) {
-                FloatingActionButton(
-                    onClick = onOpenGeminiAssistant,
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary,
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier.testTag("gemini_chat_fab"),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.AutoAwesome,
-                        contentDescription = stringResource(R.string.cd_open_gemini_chat),
-                    )
-                }
-            }
-        },
     ) { innerPadding ->
         Box(
             modifier = Modifier

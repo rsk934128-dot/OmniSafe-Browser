@@ -537,6 +537,37 @@ object AutonomousAgentEngine {
             )
         }
 
+        if (lower.contains("youtube") || lower.contains("ইউটিউব")) {
+            val ytQuery = raw
+                .replace(Regex("""(?i)\byoutube\b"""), " ")
+                .replace("ইউটিউব", " ")
+                .replace(Regex("""(?i)\b(search|find|open|for|on|in|play)\b"""), " ")
+                .replace(Regex("""(?:সার্চ|খোঁজো|খুঁজে দাও|খোলো|খুলুন|ওপেন|চালাও|চালান|করে|করো|করুন|দিয়ে|থেকে|দাও)"""), " ")
+                .replace(Regex("""(?:^|\s)এ(?:\s|$)"""), " ")
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+            val targetUrl = if (ytQuery.isNotBlank()) {
+                val encoded = java.net.URLEncoder.encode(ytQuery, "UTF-8")
+                "https://m.youtube.com/results?search_query=$encoded"
+            } else {
+                "https://m.youtube.com"
+            }
+            return AgentStepDecision(
+                action = AgentActionType.OPEN_URL,
+                urlOrQuery = targetUrl,
+                thought = if (ytQuery.isNotBlank()) {
+                    if (isBengali) "YouTube-এ \"$ytQuery\" সার্চ করে খোলা হচ্ছে।" else "Searching YouTube for \"$ytQuery\"."
+                } else {
+                    if (isBengali) "YouTube খোলা হচ্ছে।" else "Opening YouTube."
+                },
+                finalAnswer = if (ytQuery.isNotBlank()) {
+                    if (isBengali) "YouTube-এ \"$ytQuery\" খোলা হয়েছে।" else "Opened YouTube search for \"$ytQuery\"."
+                } else {
+                    if (isBengali) "YouTube খোলা হয়েছে।" else "Opened YouTube."
+                },
+            )
+        }
+
         val searchPrefixes = listOf("search ", "find ", "google ", "সার্চ ", "খোঁজো ", "খুঁজে দাও ")
         val matchedPrefix = searchPrefixes.firstOrNull { lower.startsWith(it) }
         val isExplicitSearch = matchedPrefix != null || lower.contains("search ") || lower.contains("সার্চ")

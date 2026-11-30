@@ -31,10 +31,49 @@ private var lastIntentHadDebugToken: Boolean = false
 @Volatile
 private var lastProviderInstalled: Boolean = false
 
+fun ensureFirebaseAppInitialized(context: Context): Boolean {
+    val appCtx = context.applicationContext ?: context
+    if (FirebaseApp.getApps(appCtx).any { it.name == FirebaseApp.DEFAULT_APP_NAME }) {
+        return true
+    }
+    runCatching { FirebaseApp.initializeApp(appCtx) }
+    if (FirebaseApp.getApps(appCtx).any { it.name == FirebaseApp.DEFAULT_APP_NAME }) {
+        return true
+    }
+    val res = appCtx.resources
+    val pkg = appCtx.packageName
+    fun readStr(name: String): String {
+        val id = res.getIdentifier(name, "string", pkg)
+        return if (id != 0) runCatching { appCtx.getString(id).trim() }.getOrDefault("") else ""
+    }
+    val appId = readStr("google_app_id")
+    val apiKey = readStr("google_api_key")
+    val projectId = readStr("project_id")
+    if (appId.isNotEmpty() && apiKey.isNotEmpty()) {
+        val optionsBuilder = com.google.firebase.FirebaseOptions.Builder()
+            .setApplicationId(appId)
+            .setApiKey(apiKey)
+        if (projectId.isNotEmpty()) {
+            optionsBuilder.setProjectId(projectId)
+        }
+        val senderId = readStr("gcm_defaultSenderId")
+        if (senderId.isNotEmpty()) {
+            optionsBuilder.setGcmSenderId(senderId)
+        }
+        val storageBucket = readStr("google_storage_bucket")
+        if (storageBucket.isNotEmpty()) {
+            optionsBuilder.setStorageBucket(storageBucket)
+        }
+        runCatching { FirebaseApp.initializeApp(appCtx, optionsBuilder.build()) }
+    }
+    return FirebaseApp.getApps(appCtx).any { it.name == FirebaseApp.DEFAULT_APP_NAME }
+}
+
 fun configureAppCheck(context: Context, intent: Intent?) {
     try {
-        if (FirebaseApp.getApps(context).none { it.name == FirebaseApp.DEFAULT_APP_NAME }) {
-            FirebaseApp.initializeApp(context)
+        if (!ensureFirebaseAppInitialized(context)) {
+            Log.w(TAG, "Default FirebaseApp could not be initialized from resources.")
+            return
         }
 
         if (BuildConfig.DEBUG) {

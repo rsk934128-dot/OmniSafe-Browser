@@ -124,7 +124,7 @@
     <string name="auto_ai_title">OnionShield Core AI</string>
     <string name="auto_ai_hud_title">Auto AI Agent</string>
     <string name="auto_ai_subtitle">Your own autonomous AI — navigates, searches, clicks, types &amp; hardens privacy automatically</string>
-    <string name="auto_ai_input_hint">Tell your AI what to do (Bangla or English)…</string>
+    <string name="auto_ai_input_hint">Ask AI (Bangla / English)…</string>
     <string name="auto_ai_run">Run AI</string>
     <string name="auto_ai_stop">Stop AI</string>
     <string name="auto_ai_menu_item">OnionShield Auto AI Agent</string>
