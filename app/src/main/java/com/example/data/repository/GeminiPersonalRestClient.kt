@@ -2,6 +2,9 @@ package com.example.data.repository
 
 import android.graphics.Bitmap
 import android.util.Base64
+import com.example.browser.AgentStepDecision
+import com.example.browser.AutonomousAgentEngine
+import com.example.browser.BrowserAgentObservation
 import com.example.browser.PendingTradeSnapshot
 import com.example.browser.TradeOutcomeVerification
 import com.example.browser.TradeSignalDecision
@@ -30,6 +33,8 @@ class GeminiPersonalRestClient(
 ) {
     @Volatile
     private var cachedModelName: String? = null
+    @Volatile
+    private var cachedRankedModels: List<String> = emptyList()
     @Volatile
     private var cachedKeyFingerprint: Int = 0
     @Volatile
@@ -360,6 +365,122 @@ class GeminiPersonalRestClient(
         GeminiShieldRepository.parseTradeOutcomeVerificationJson(stripJsonCodeFences(rawText))
     }
 
+    suspend fun planNextAutonomousAgentStep(
+        apiKey: String,
+        userGoal: String,
+        observation: BrowserAgentObservation,
+        screenshot: Bitmap?,
+        stepNumber: Int,
+        maxSteps: Int,
+    ): AgentStepDecision = withContext(Dispatchers.IO) {
+        val modelName = resolveActiveModel(apiKey)
+        val prompt = AutonomousAgentEngine.buildAgentStepPrompt(
+            userGoal = userGoal,
+            observation = observation,
+            stepNumber = stepNumber,
+            maxSteps = maxSteps,
+        )
+        val partsArray = JSONArray()
+        if (screenshot != null) {
+            partsArray.put(
+                JSONObject().put(
+                    "inline_data",
+                    JSONObject()
+                        .put("mime_type", "image/jpeg")
+                        .put("data", encodeBitmapToJpegBase64(screenshot, maxDimensionPx = 600)),
+                ),
+            )
+        }
+        partsArray.put(JSONObject().put("text", prompt))
+
+        val actionsEnum = JSONArray()
+            .put("OPEN_URL")
+            .put("SEARCH_WEB")
+            .put("NEW_TAB")
+            .put("GO_BACK")
+            .put("GO_FORWARD")
+            .put("RELOAD")
+            .put("CLICK_ELEMENT")
+            .put("TYPE_TEXT")
+            .put("SCROLL_PAGE")
+            .put("SWITCH_MODE")
+            .put("SET_PRIVACY_SHIELD")
+            .put("BOOKMARK_PAGE")
+            .put("OPEN_TRADE_PILOT")
+            .put("WAIT")
+            .put("DONE")
+
+        val agentSchema = JSONObject()
+            .put("type", "OBJECT")
+            .put(
+                "properties",
+                JSONObject()
+                    .put("action", JSONObject().put("type", "STRING").put("enum", actionsEnum))
+                    .put("thought", JSONObject().put("type", "STRING"))
+                    .put("targetIndex", JSONObject().put("type", "INTEGER"))
+                    .put("textValue", JSONObject().put("type", "STRING"))
+                    .put("urlOrQuery", JSONObject().put("type", "STRING"))
+                    .put("toggleValue", JSONObject().put("type", "BOOLEAN"))
+                    .put(
+                        "scrollDirection",
+                        JSONObject().put("type", "STRING").put(
+                            "enum",
+                            JSONArray().put("DOWN").put("UP").put("TOP").put("BOTTOM"),
+                        ),
+                    )
+                    .put("normalizedX", JSONObject().put("type", "NUMBER"))
+                    .put("normalizedY", JSONObject().put("type", "NUMBER"))
+                    .put("submitAfterType", JSONObject().put("type", "BOOLEAN"))
+                    .put("finalAnswer", JSONObject().put("type", "STRING")),
+            )
+            .put(
+                "required",
+                JSONArray()
+                    .put("action")
+                    .put("thought")
+                    .put("targetIndex")
+                    .put("textValue")
+                    .put("urlOrQuery")
+                    .put("toggleValue")
+                    .put("scrollDirection")
+                    .put("normalizedX")
+                    .put("normalizedY")
+                    .put("submitAfterType")
+                    .put("finalAnswer"),
+            )
+
+        val systemInstruction = JSONObject().put(
+            "parts",
+            JSONArray().put(
+                JSONObject().put("text", AutonomousAgentEngine.AGENT_SYSTEM_INSTRUCTION),
+            ),
+        )
+
+        val body = JSONObject()
+            .put("system_instruction", systemInstruction)
+            .put(
+                "contents",
+                JSONArray().put(
+                    JSONObject()
+                        .put("role", "user")
+                        .put("parts", partsArray),
+                ),
+            )
+            .put(
+                "generationConfig",
+                JSONObject()
+                    .put("responseMimeType", "application/json")
+                    .put("responseSchema", agentSchema),
+            )
+
+        val rawText = executeGenerateContentWithModelRetry(
+            apiKey = apiKey,
+            initialModel = modelName,
+            payload = body,
+        )
+        AutonomousAgentEngine.parseAgentStepDecisionJson(stripJsonCodeFences(rawText))
+    }
+
     private fun resolveActiveModel(apiKey: String, forceRefresh: Boolean = false): String {
         val now = System.currentTimeMillis()
         val keyFp = apiKey.hashCode()
@@ -367,24 +488,25 @@ class GeminiPersonalRestClient(
         if (!forceRefresh && cached != null && cachedKeyFingerprint == keyFp && now - cachedAtMs < MODEL_CACHE_TTL_MS) {
             return cached
         }
-        val discovered = runCatching { fetchDiscoveredModelName(apiKey) }.getOrNull()
-        val resolved = discovered ?: GeminiShieldRepository.MODEL_NAME
+        val discovered = runCatching { fetchDiscoveredModelNames(apiKey) }.getOrNull().orEmpty()
+        val resolved = discovered.firstOrNull() ?: GeminiShieldRepository.MODEL_NAME
+        cachedRankedModels = discovered
         cachedModelName = resolved
         cachedKeyFingerprint = keyFp
         cachedAtMs = now
         return resolved
     }
 
-    private fun fetchDiscoveredModelName(apiKey: String): String? {
+    private fun fetchDiscoveredModelNames(apiKey: String): List<String> {
         val request = Request.Builder()
             .url("$BASE_URL/models?pageSize=50")
             .header("x-goog-api-key", apiKey)
             .get()
             .build()
         httpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return null
+            if (!response.isSuccessful) return emptyList()
             val bodyStr = response.body?.string().orEmpty()
-            return pickBestFlashModelName(bodyStr)
+            return pickRankedFlashModelNames(bodyStr)
         }
     }
 
@@ -393,32 +515,35 @@ class GeminiPersonalRestClient(
         initialModel: String,
         payload: JSONObject,
     ): String {
-        val candidates = linkedSetOf(
-            initialModel,
-            GeminiShieldRepository.FALLBACK_MODEL_NAME,
-            GeminiShieldRepository.MODEL_NAME,
-        ).toList()
+        val candidates = linkedSetOf<String>().apply {
+            add(initialModel)
+            addAll(cachedRankedModels)
+            add(GeminiShieldRepository.FALLBACK_MODEL_NAME)
+            add(GeminiShieldRepository.MODEL_NAME)
+        }.toList()
         var lastErr: Exception? = null
         for ((idx, modelCandidate) in candidates.withIndex()) {
             try {
                 return executeGenerateContent(apiKey, modelCandidate, payload)
             } catch (err: GeminiRestHttpException) {
                 lastErr = err
-                val retryable = err.statusCode in setOf(400, 404, 429, 500, 502, 503, 504)
+                val invalidKey = err.message.contains("api key", ignoreCase = true) &&
+                    (err.message.contains("invalid", ignoreCase = true) || err.message.contains("not valid", ignoreCase = true))
+                val retryable = !invalidKey && err.statusCode in setOf(400, 403, 404, 429, 500, 502, 503, 504)
                 if (!retryable || idx == candidates.lastIndex) {
                     throw err
                 }
                 if (err.statusCode == 404 || err.statusCode == 400) {
                     resolveActiveModel(apiKey, forceRefresh = true)
                 } else {
-                    Thread.sleep(900L)
+                    Thread.sleep(700L)
                 }
             } catch (err: java.io.IOException) {
                 lastErr = err
                 if (idx == candidates.lastIndex) {
                     throw err
                 }
-                Thread.sleep(900L)
+                Thread.sleep(700L)
             }
         }
         throw lastErr ?: IllegalStateException("Gemini REST request failed.")
@@ -521,16 +646,17 @@ class GeminiPersonalRestClient(
          * Pure-Kotlin dynamic model picker over `/v1beta/models` JSON so tests pass cleanly on JVM.
          * Never relies on hardcoded legacy model names.
          */
-        fun pickBestFlashModelName(modelsJson: String): String? {
-            if (modelsJson.isBlank()) return null
+        fun pickBestFlashModelName(modelsJson: String): String? =
+            pickRankedFlashModelNames(modelsJson).firstOrNull()
+
+        fun pickRankedFlashModelNames(modelsJson: String, limit: Int = 5): List<String> {
+            if (modelsJson.isBlank()) return emptyList()
             val modelBlocks = Regex("""\{[^{}]*"name"\s*:\s*"models/([^"]+)"[^{}]*\}""")
                 .findAll(modelsJson)
                 .toList()
-            if (modelBlocks.isEmpty()) return null
+            if (modelBlocks.isEmpty()) return emptyList()
 
-            var bestName: String? = null
-            var bestScore = Int.MIN_VALUE
-
+            val scored = mutableListOf<Pair<String, Int>>()
             for (match in modelBlocks) {
                 val block = match.value
                 val rawName = match.groupValues.getOrNull(1)?.trim().orEmpty()
@@ -559,12 +685,13 @@ class GeminiPersonalRestClient(
                 }
                 if (lower.contains("preview")) score += 20
                 if (lower.contains("live")) score -= 300
-                if (score > bestScore) {
-                    bestScore = score
-                    bestName = rawName
-                }
+                scored.add(rawName to score)
             }
-            return bestName
+            return scored
+                .sortedByDescending { it.second }
+                .map { it.first }
+                .distinct()
+                .take(limit)
         }
     }
 }

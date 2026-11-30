@@ -165,8 +165,16 @@ object TradeLearningEngine {
                         if (pm) {
                             profitDelta = parseFloat(pm[1].replace(/,/g, ''));
                         }
-                        if (rect.top >= vh * 0.10 && rect.top <= vh * 0.70) {
+                        if (rect.top >= vh * 0.10 && rect.top <= vh * 0.72) {
                             winLossHint = 'WIN';
+                        }
+                    } else if (/\b(you lost|deal lost|loss|expired out)\b/i.test(t) || /^-\s*[৳$€£₹]?\s*\d[\d,]*(\.\d+)?$/.test(t)) {
+                        var lm = t.match(/-\s*[৳$€£₹]?\s*(\d[\d,]*(\.\d+)?)/);
+                        if (lm && profitDelta === null) {
+                            profitDelta = -parseFloat(lm[1].replace(/,/g, ''));
+                        }
+                        if (!winLossHint && rect.top >= vh * 0.10 && rect.top <= vh * 0.72) {
+                            winLossHint = 'LOSS';
                         }
                     }
                 }

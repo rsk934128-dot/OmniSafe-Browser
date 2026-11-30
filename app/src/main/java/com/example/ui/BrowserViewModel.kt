@@ -18,11 +18,19 @@ import android.webkit.WebView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.browser.AgentActionType
+import com.example.browser.AgentDomElement
+import com.example.browser.AgentStepDecision
+import com.example.browser.AgentStepRecord
+import com.example.browser.AutonomousAgentEngine
+import com.example.browser.BackgroundCapableWebView
+import com.example.browser.BrowserAgentObservation
 import com.example.browser.DetectedTradeButton
 import com.example.browser.DownloadFileHelper
 import com.example.browser.HomeAppShortcutHelper
 import com.example.browser.LiveMonitorForegroundService
 import com.example.browser.LiveSessionRuntime
+import com.example.browser.OnDeviceTradeSignalEngine
 import com.example.browser.OnionShieldVpnService
 import com.example.browser.PendingTradeSnapshot
 import com.example.browser.PrivacyScripts
@@ -121,6 +129,26 @@ data class TradePilotUiState(
     val learningProfile: TradeLearningProfile = TradeLearningProfile(),
     val pendingVerification: PendingTradeSnapshot? = null,
     val isVerifyingOutcome: Boolean = false,
+    val useLocalVisionOnly: Boolean = false,
+    val lastAnalysisSource: String? = null,
+    val autoSwitchedToLocalDueToBilling: Boolean = false,
+)
+
+data class AutoAgentUiState(
+    val isPanelExpanded: Boolean = false,
+    val isRunning: Boolean = false,
+    val isCapturingScreen: Boolean = false,
+    val currentGoal: String = "",
+    val currentStepNumber: Int = 0,
+    val maxSteps: Int = 8,
+    val statusText: String = "",
+    val finalSummary: String? = null,
+    val lastError: String? = null,
+    val needsAiKeySetup: Boolean = false,
+    val steps: List<AgentStepRecord> = emptyList(),
+    val lastTapNormX: Float? = null,
+    val lastTapNormY: Float? = null,
+    val lastTapLabel: String? = null,
 )
 
 data class BrowserUiState(
@@ -147,6 +175,7 @@ data class BrowserUiState(
     val isAppLocked: Boolean = true,
     val isAppLockConfigLoaded: Boolean = false,
     val tradePilot: TradePilotUiState = TradePilotUiState(),
+    val autoAgent: AutoAgentUiState = AutoAgentUiState(),
 ) {
     val activeTab: BrowserTab
         get() = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
@@ -165,7 +194,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val autoFallbackAttemptedIds = mutableSetOf<Long>()
     private var tradeAutoPilotJob: Job? = null
     private var pendingOutcomeJob: Job? = null
+    private var autonomousAgentJob: Job? = null
     private var lastDetectedTradeButtons: List<DetectedTradeButton> = emptyList()
+    private var lastTradeExecuteRequested: Boolean = false
 
     private val _uiState = MutableStateFlow(BrowserUiState())
     val uiState: StateFlow<BrowserUiState> = _uiState.asStateFlow()
@@ -2094,6 +2125,61 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun setTradeLocalVisionMode(localOnly: Boolean) {
+        _uiState.update { state ->
+            state.copy(
+                tradePilot = state.tradePilot.copy(
+                    useLocalVisionOnly = localOnly,
+                    autoSwitchedToLocalDueToBilling = if (!localOnly) false else state.tradePilot.autoSwitchedToLocalDueToBilling,
+                    lastError = null,
+                    needsAiKeySetup = if (localOnly) false else state.tradePilot.needsAiKeySetup,
+                ),
+                statusBannerMessage = if (localOnly) {
+                    "Trade Pilot: On-Device Vision active (no cloud billing)"
+                } else {
+                    "Trade Pilot: Cloud Gemini AI selected"
+                },
+            )
+        }
+    }
+
+    fun switchTradeToOnDeviceAndRetry() {
+        setTradeLocalVisionMode(true)
+        analyzeScreenForTrade(lastTradeExecuteRequested)
+    }
+
+    fun onAiConnectionUpdated() {
+        val stateBefore = _uiState.value
+        val hadTradeIssue = stateBefore.tradePilot.needsAiKeySetup ||
+            stateBefore.tradePilot.autoSwitchedToLocalDueToBilling ||
+            !stateBefore.tradePilot.lastError.isNullOrBlank()
+        val pendingAgentGoal = if (stateBefore.autoAgent.needsAiKeySetup) {
+            stateBefore.autoAgent.currentGoal.trim()
+        } else {
+            ""
+        }
+        _uiState.update { state ->
+            state.copy(
+                tradePilot = state.tradePilot.copy(
+                    useLocalVisionOnly = false,
+                    autoSwitchedToLocalDueToBilling = false,
+                    lastError = null,
+                    needsAiKeySetup = false,
+                ),
+                autoAgent = state.autoAgent.copy(
+                    lastError = null,
+                    needsAiKeySetup = false,
+                ),
+                statusBannerMessage = "AI connection configuration updated.",
+            )
+        }
+        if (hadTradeIssue && stateBefore.tradePilot.isPanelExpanded && !stateBefore.activeTab.isStartPage) {
+            analyzeScreenForTrade(lastTradeExecuteRequested)
+        } else if (pendingAgentGoal.isNotEmpty()) {
+            startAutonomousTask(pendingAgentGoal)
+        }
+    }
+
     fun setTradeMinConfidence(percent: Int) {
         val clamped = percent.coerceIn(50, 95)
         val currentProfile = _uiState.value.tradePilot.learningProfile
@@ -2397,6 +2483,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private suspend fun runTradeScreenAnalysisInternal(executeClick: Boolean) {
+        lastTradeExecuteRequested = executeClick
         val activeTab = _uiState.value.activeTab
         if (activeTab.isStartPage) {
             _uiState.update { state ->
@@ -2472,17 +2559,58 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
 
             val controlsSummary = TradePilotHelper.formatControlsSummary(detectedButtons)
-            val learningMemoryContext = TradeLearningEngine.buildPromptMemoryContext(
-                _uiState.value.tradePilot.learningProfile,
-            )
-            val decision = withContext(Dispatchers.IO) {
-                geminiShieldRepository.analyzeScreenForTradeSignal(
-                    screenshot = currentFrame,
-                    pageUrl = activeTab.url,
-                    domControlsSummary = controlsSummary,
-                    previousScreenshot = priorFrame,
-                    learningContext = learningMemoryContext,
-                )
+            val currentProfile = _uiState.value.tradePilot.learningProfile
+            val learningMemoryContext = TradeLearningEngine.buildPromptMemoryContext(currentProfile)
+            val useLocalOnly = _uiState.value.tradePilot.useLocalVisionOnly
+
+            var analysisSource = "Gemini AI"
+            var autoSwitchedFromBilling = false
+            val decision = if (useLocalOnly) {
+                analysisSource = "On-Device"
+                withContext(Dispatchers.Default) {
+                    OnDeviceTradeSignalEngine.analyzeChartFrames(
+                        currentFrame = currentFrame,
+                        previousFrame = priorFrame,
+                        domButtons = detectedButtons,
+                        learningProfile = currentProfile,
+                        pageTitle = activeTab.title,
+                        pageUrl = activeTab.url,
+                    )
+                }
+            } else {
+                try {
+                    withContext(Dispatchers.IO) {
+                        geminiShieldRepository.analyzeScreenForTradeSignal(
+                            screenshot = currentFrame,
+                            pageUrl = activeTab.url,
+                            domControlsSummary = controlsSummary,
+                            previousScreenshot = priorFrame,
+                            learningContext = learningMemoryContext,
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (GeminiShieldRepository.requiresUserAiConnectionAction(e) ||
+                        GeminiShieldRepository.isTransientHighDemandError(e)
+                    ) {
+                        android.util.Log.w("TradePilot", "Cloud AI unavailable (${e.message}); falling back to OnDeviceTradeSignalEngine")
+                        analysisSource = "On-Device"
+                        autoSwitchedFromBilling = GeminiShieldRepository.requiresUserAiConnectionAction(e)
+                        withContext(Dispatchers.Default) {
+                            OnDeviceTradeSignalEngine.analyzeChartFrames(
+                                currentFrame = currentFrame,
+                                previousFrame = priorFrame,
+                                domButtons = detectedButtons,
+                                learningProfile = currentProfile,
+                                pageTitle = activeTab.title,
+                                pageUrl = activeTab.url,
+                            )
+                        }
+                    } else {
+                        throw e
+                    }
+                }
             }
 
             val resolvedTarget = TradePilotHelper.resolveClickTarget(
@@ -2518,6 +2646,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
             _uiState.update { state ->
                 val banner = when {
+                    autoSwitchedFromBilling && clicked ->
+                        "On-Device AI Clicked ${decision.decision.name} (${decision.confidence}% • Zero Billing)"
+                    autoSwitchedFromBilling ->
+                        "Cloud billing unavailable — OnionShield On-Device Vision active (${decision.decision.name})"
                     clicked && resolvedTarget != null ->
                         "AI Clicked ${decision.decision.name} (${decision.confidence}% • ${decision.assetName})"
                     executeClick && decision.decision == TradeDecision.HOLD ->
@@ -2540,7 +2672,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         pendingVerification = newPending ?: state.tradePilot.pendingVerification,
                         isVerifyingOutcome = if (newPending != null) false else state.tradePilot.isVerifyingOutcome,
                         lastError = clickFailureReason,
-                        needsAiKeySetup = false,
+                        needsAiKeySetup = autoSwitchedFromBilling,
+                        useLocalVisionOnly = if (autoSwitchedFromBilling) true else state.tradePilot.useLocalVisionOnly,
+                        autoSwitchedToLocalDueToBilling = if (autoSwitchedFromBilling) true else state.tradePilot.autoSwitchedToLocalDueToBilling,
+                        lastAnalysisSource = analysisSource,
                     ),
                     statusBannerMessage = banner ?: state.statusBannerMessage,
                 )
@@ -2553,13 +2688,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             throw e
         } catch (e: Exception) {
             android.util.Log.w("TradePilot", "Screen analysis failed: ${e::class.java.simpleName}: ${e.message}")
-            val needsSetup = GeminiShieldRepository.isAppCheckOrAttestationError(e)
+            val needsSetup = GeminiShieldRepository.requiresUserAiConnectionAction(e)
             val isTimeout = e is kotlinx.coroutines.TimeoutCancellationException ||
                 (e.message?.contains("timeout", ignoreCase = true) == true) ||
                 (e.message?.contains("timed out", ignoreCase = true) == true)
             val friendlyMsg = when {
+                GeminiShieldRepository.isInvalidApiKeyError(e) ->
+                    "Saved Gemini API key is invalid or expired. Tap AI Key to update or switch to On-Device."
+                GeminiShieldRepository.isProjectFreeTierOrBillingError(e) ->
+                    "Firebase project billing is unavailable. Switched to On-Device mode or tap AI Key."
                 needsSetup ->
-                    "Installed APK needs a Personal Gemini Key (App Check HTTP 403). Tap the Key icon above."
+                    "Installed APK needs a Personal Gemini Key (App Check HTTP 403). Tap AI Key or use On-Device."
                 isTimeout ->
                     "Gemini Vision timed out over current network. Tap Scan & Click again."
                 GeminiShieldRepository.isTransientHighDemandError(e) ->
@@ -2759,6 +2898,572 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
         }
 
+    // --- Autonomous Core AI Agent ("My AI") ---
+
+    fun toggleAutoAgentPanel() {
+        _uiState.update { state ->
+            val opening = !state.autoAgent.isPanelExpanded
+            state.copy(
+                autoAgent = state.autoAgent.copy(isPanelExpanded = opening),
+                tradePilot = if (opening) state.tradePilot.copy(isPanelExpanded = false) else state.tradePilot,
+            )
+        }
+    }
+
+    fun openAutoAgentPanel() {
+        _uiState.update { state ->
+            state.copy(
+                autoAgent = state.autoAgent.copy(isPanelExpanded = true),
+                tradePilot = state.tradePilot.copy(isPanelExpanded = false),
+            )
+        }
+    }
+
+    fun closeAutoAgentPanel() {
+        _uiState.update { state ->
+            state.copy(autoAgent = state.autoAgent.copy(isPanelExpanded = false))
+        }
+    }
+
+    fun clearAutoAgentHistory() {
+        if (_uiState.value.autoAgent.isRunning) return
+        _uiState.update { state ->
+            state.copy(
+                autoAgent = state.autoAgent.copy(
+                    currentGoal = "",
+                    currentStepNumber = 0,
+                    statusText = "",
+                    finalSummary = null,
+                    lastError = null,
+                    needsAiKeySetup = false,
+                    steps = emptyList(),
+                    lastTapNormX = null,
+                    lastTapNormY = null,
+                    lastTapLabel = null,
+                ),
+            )
+        }
+    }
+
+    fun clearAutoAgentTapIndicator() {
+        _uiState.update { state ->
+            state.copy(
+                autoAgent = state.autoAgent.copy(
+                    lastTapNormX = null,
+                    lastTapNormY = null,
+                ),
+            )
+        }
+    }
+
+    fun stopAutonomousTask() {
+        autonomousAgentJob?.cancel()
+        autonomousAgentJob = null
+        _uiState.update { state ->
+            state.copy(
+                autoAgent = state.autoAgent.copy(
+                    isRunning = false,
+                    isCapturingScreen = false,
+                    statusText = "Autonomous AI stopped by user.",
+                ),
+                statusBannerMessage = "Autonomous AI paused.",
+            )
+        }
+    }
+
+    fun startAutonomousTask(rawGoal: String, maxSteps: Int = 8) {
+        val goal = rawGoal.trim()
+        if (goal.isEmpty()) return
+        if (!_uiState.value.securityConfig.aiAssistantEnabled) {
+            viewModelScope.launch { prefsRepo.setAiAssistantEnabled(true) }
+        }
+        autonomousAgentJob?.cancel()
+        val boundedMaxSteps = maxSteps.coerceIn(2, 12)
+        _uiState.update { state ->
+            state.copy(
+                autoAgent = AutoAgentUiState(
+                    isPanelExpanded = true,
+                    isRunning = true,
+                    currentGoal = goal,
+                    currentStepNumber = 0,
+                    maxSteps = boundedMaxSteps,
+                    statusText = "Observing browser & planning first step…",
+                ),
+                tradePilot = state.tradePilot.copy(isPanelExpanded = false),
+            )
+        }
+
+        autonomousAgentJob = viewModelScope.launch {
+            val stepRecords = mutableListOf<AgentStepRecord>()
+            try {
+                for (step in 1..boundedMaxSteps) {
+                    if (!isActive) break
+                    _uiState.update { state ->
+                        state.copy(
+                            autoAgent = state.autoAgent.copy(
+                                currentStepNumber = step,
+                                statusText = "Step $step/$boundedMaxSteps: Observing screen…",
+                                lastError = null,
+                            ),
+                        )
+                    }
+
+                    val snapshotState = _uiState.value
+                    val tab = snapshotState.activeTab
+                    var visibleText = ""
+                    var domElements = emptyList<AgentDomElement>()
+                    var screenshot: android.graphics.Bitmap? = null
+
+                    if (!tab.isStartPage) {
+                        _uiState.update { s ->
+                            s.copy(autoAgent = s.autoAgent.copy(isCapturingScreen = true))
+                        }
+                        delay(60L)
+                        val captured = captureAutonomousSnapshotSuspend(tab.id, includeScreenshot = true)
+                        visibleText = captured.first
+                        domElements = captured.second
+                        screenshot = captured.third
+                        _uiState.update { s ->
+                            s.copy(autoAgent = s.autoAgent.copy(isCapturingScreen = false))
+                        }
+                    }
+
+                    val cfg = _uiState.value.securityConfig
+                    val shieldSummary = listOfNotNull(
+                        "NoScript".takeIf { cfg.noScriptEnabled },
+                        "AdBlock".takeIf { cfg.trackerBlockerEnabled },
+                        "HTTPS-Only".takeIf { cfg.httpsEverywhereEnabled },
+                        "WebRTC-Guard".takeIf { cfg.webRtcLeakProtectionEnabled },
+                        "Fingerprint".takeIf { cfg.fingerprintRandomizationEnabled },
+                    ).joinToString(", ").ifBlank { "Minimal" }
+
+                    val observation = BrowserAgentObservation(
+                        url = tab.url,
+                        title = tab.title,
+                        isStartPage = tab.isStartPage,
+                        browserMode = cfg.browserMode,
+                        torConnected = snapshotState.torProxyState is TorProxyState.Connected,
+                        trackersBlocked = snapshotState.totalTrackersBlocked,
+                        scriptsBlocked = snapshotState.totalScriptsBlocked,
+                        activeShieldSummary = shieldSummary,
+                        openTabsCount = snapshotState.tabs.size,
+                        visibleText = visibleText,
+                        domElements = domElements,
+                        recentSteps = stepRecords.toList(),
+                    )
+
+                    _uiState.update { s ->
+                        s.copy(
+                            autoAgent = s.autoAgent.copy(
+                                statusText = "Step $step/$boundedMaxSteps: AI thinking…",
+                            ),
+                        )
+                    }
+
+                    val decision = try {
+                        withContext(Dispatchers.IO) {
+                            geminiShieldRepository.planNextAutonomousAgentStep(
+                                userGoal = goal,
+                                observation = observation,
+                                screenshot = screenshot,
+                                stepNumber = step,
+                                maxSteps = boundedMaxSteps,
+                            )
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val localDecision = if (step == 1 && GeminiShieldRepository.requiresUserAiConnectionAction(e)) {
+                            AutonomousAgentEngine.tryPlanDirectDeviceFallbackStep(goal, observation)
+                        } else {
+                            null
+                        }
+                        if (localDecision != null) {
+                            val localOutcome = executeAutonomousAgentAction(
+                                tabId = _uiState.value.activeTabId,
+                                decision = localDecision,
+                                domElements = domElements,
+                            )
+                            val doneAnswer = localDecision.finalAnswer.ifBlank { localOutcome.second }
+                            stepRecords.add(
+                                AgentStepRecord(
+                                    stepNumber = step,
+                                    actionLabel = formatAgentActionLabel(localDecision),
+                                    thought = localDecision.thought,
+                                    outcome = localOutcome.second,
+                                    isSuccess = localOutcome.first,
+                                ),
+                            )
+                            _uiState.update { state ->
+                                state.copy(
+                                    autoAgent = state.autoAgent.copy(
+                                        isRunning = false,
+                                        isCapturingScreen = false,
+                                        isPanelExpanded = if (localDecision.action == AgentActionType.OPEN_TRADE_PILOT) false else true,
+                                        statusText = "Completed locally without cloud billing.",
+                                        finalSummary = doneAnswer,
+                                        steps = stepRecords.toList(),
+                                    ),
+                                    statusBannerMessage = doneAnswer.take(90),
+                                )
+                            }
+                            return@launch
+                        }
+                        throw e
+                    } finally {
+                        runCatching { screenshot?.recycle() }
+                    }
+
+                    if (!isActive) break
+
+                    if (decision.action == AgentActionType.DONE) {
+                        val answer = decision.finalAnswer.ifBlank {
+                            decision.thought.ifBlank { "Task completed." }
+                        }
+                        stepRecords.add(
+                            AgentStepRecord(
+                                stepNumber = step,
+                                actionLabel = "DONE",
+                                thought = decision.thought,
+                                outcome = answer,
+                                isSuccess = true,
+                            ),
+                        )
+                        _uiState.update { state ->
+                            state.copy(
+                                autoAgent = state.autoAgent.copy(
+                                    isRunning = false,
+                                    statusText = "Completed in $step step(s).",
+                                    finalSummary = answer,
+                                    steps = stepRecords.toList(),
+                                ),
+                                statusBannerMessage = answer.take(90),
+                            )
+                        }
+                        return@launch
+                    }
+
+                    _uiState.update { s ->
+                        s.copy(
+                            autoAgent = s.autoAgent.copy(
+                                statusText = "Step $step: Executing ${decision.action.name}…",
+                            ),
+                        )
+                    }
+
+                    val outcome = executeAutonomousAgentAction(
+                        tabId = _uiState.value.activeTabId,
+                        decision = decision,
+                        domElements = domElements,
+                    )
+
+                    stepRecords.add(
+                        AgentStepRecord(
+                            stepNumber = step,
+                            actionLabel = formatAgentActionLabel(decision),
+                            thought = decision.thought,
+                            outcome = outcome.second,
+                            isSuccess = outcome.first,
+                        ),
+                    )
+                    _uiState.update { state ->
+                        state.copy(
+                            autoAgent = state.autoAgent.copy(
+                                steps = stepRecords.toList(),
+                            ),
+                        )
+                    }
+
+                    if (decision.action == AgentActionType.OPEN_TRADE_PILOT) {
+                        _uiState.update { state ->
+                            state.copy(
+                                autoAgent = state.autoAgent.copy(
+                                    isRunning = false,
+                                    isPanelExpanded = false,
+                                    statusText = "Handed over to AI Trade Pilot.",
+                                    finalSummary = decision.thought.ifBlank { "AI Trade Pilot opened." },
+                                ),
+                            )
+                        }
+                        return@launch
+                    }
+
+                    delay(350L)
+                }
+
+                val limitSummary = "Completed $boundedMaxSteps autonomous steps. Review results above or give a follow-up instruction."
+                _uiState.update { state ->
+                    state.copy(
+                        autoAgent = state.autoAgent.copy(
+                            isRunning = false,
+                            statusText = "Reached max step budget ($boundedMaxSteps).",
+                            finalSummary = limitSummary,
+                        ),
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("AutoAgent", "Autonomous step failed: ${e::class.java.simpleName}: ${e.message}")
+                val needsSetup = GeminiShieldRepository.requiresUserAiConnectionAction(e)
+                val friendlyMsg = when {
+                    GeminiShieldRepository.isProjectFreeTierOrBillingError(e) ->
+                        "Firebase project free tier is unavailable. Enable billing at aistudio.google.com/billing or tap Connect AI Key to use a Gemini API key."
+                    needsSetup ->
+                        "Installed APK needs a Personal Gemini Key (App Check HTTP 403). Tap Key setup to connect."
+                    GeminiShieldRepository.isTransientHighDemandError(e) ->
+                        "AI service is briefly busy. Please retry your task."
+                    else ->
+                        e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Autonomous AI encountered an error."
+                }
+                _uiState.update { state ->
+                    state.copy(
+                        autoAgent = state.autoAgent.copy(
+                            isRunning = false,
+                            isCapturingScreen = false,
+                            statusText = "Paused due to error.",
+                            lastError = friendlyMsg,
+                            needsAiKeySetup = needsSetup,
+                        ),
+                    )
+                }
+            } finally {
+                _uiState.update { state ->
+                    state.copy(autoAgent = state.autoAgent.copy(isCapturingScreen = false))
+                }
+            }
+        }
+    }
+
+    private suspend fun executeAutonomousAgentAction(
+        tabId: String,
+        decision: AgentStepDecision,
+        domElements: List<AgentDomElement>,
+    ): Pair<Boolean, String> {
+        return when (decision.action) {
+            AgentActionType.OPEN_URL, AgentActionType.SEARCH_WEB -> {
+                val target = decision.urlOrQuery.ifBlank { decision.textValue }.trim()
+                if (target.isEmpty()) {
+                    false to "Empty URL or query."
+                } else {
+                    openUrlOrSearch(target, tabId)
+                    waitForTabLoadSettled(tabId)
+                    true to "Loaded: $target"
+                }
+            }
+
+            AgentActionType.NEW_TAB -> {
+                val target = decision.urlOrQuery.trim()
+                val mode = if (TrackerAndUrlEngine.isOnionUrl(target)) {
+                    BrowserMode.TOR_ONION
+                } else {
+                    _uiState.value.securityConfig.browserMode
+                }
+                createNewTab(mode = mode, initialUrl = target.ifBlank { ABOUT_START_URL })
+                if (target.isNotBlank()) {
+                    waitForTabLoadSettled(_uiState.value.activeTabId)
+                }
+                true to if (target.isBlank()) "Opened new tab" else "Opened new tab: $target"
+            }
+
+            AgentActionType.GO_BACK -> {
+                val moved = goBack()
+                delay(900L)
+                moved to if (moved) "Navigated back" else "Cannot go back further"
+            }
+
+            AgentActionType.GO_FORWARD -> {
+                goForward()
+                delay(900L)
+                true to "Navigated forward"
+            }
+
+            AgentActionType.RELOAD -> {
+                reloadOrStop()
+                waitForTabLoadSettled(tabId)
+                true to "Reloaded current page"
+            }
+
+            AgentActionType.CLICK_ELEMENT -> {
+                if (_uiState.value.activeTab.isStartPage) {
+                    false to "Not on a webpage yet."
+                } else {
+                    val (nx, ny) = AutonomousAgentEngine.resolveElementCoordinates(decision, domElements)
+                    val label = decision.targetIndex?.let { idx ->
+                        domElements.firstOrNull { it.index == idx }?.text?.takeIf { it.isNotBlank() }
+                    } ?: "Tap"
+                    _uiState.update { state ->
+                        state.copy(
+                            autoAgent = state.autoAgent.copy(
+                                lastTapNormX = nx,
+                                lastTapNormY = ny,
+                                lastTapLabel = label.take(18),
+                            ),
+                        )
+                    }
+                    val ok = clickDomOrTouchSuspend(tabId, nx, ny)
+                    delay(1400L)
+                    waitForTabLoadSettled(tabId, timeoutMs = 2400L)
+                    ok to if (ok) "Clicked \"$label\"" else "Click failed at ($nx, $ny)"
+                }
+            }
+
+            AgentActionType.TYPE_TEXT -> {
+                if (_uiState.value.activeTab.isStartPage) {
+                    false to "Open a webpage before typing into form fields."
+                } else {
+                    val (nx, ny) = AutonomousAgentEngine.resolveElementCoordinates(decision, domElements)
+                    val ok = executeDomTypeTextSuspend(
+                        tabId = tabId,
+                        normX = nx,
+                        normY = ny,
+                        text = decision.textValue,
+                        submitAfterType = decision.submitAfterType,
+                    )
+                    if (decision.submitAfterType) {
+                        delay(1300L)
+                        waitForTabLoadSettled(tabId, timeoutMs = 2800L)
+                    } else {
+                        delay(500L)
+                    }
+                    ok to if (ok) {
+                        "Typed \"${decision.textValue.take(28)}\"${if (decision.submitAfterType) " & submitted" else ""}"
+                    } else {
+                        "No editable field found at target"
+                    }
+                }
+            }
+
+            AgentActionType.SCROLL_PAGE -> {
+                val ok = executeDomScrollSuspend(tabId, decision.scrollDirection)
+                delay(650L)
+                ok to "Scrolled ${decision.scrollDirection}"
+            }
+
+            AgentActionType.SWITCH_MODE -> {
+                val wantTor = decision.urlOrQuery.contains("TOR", ignoreCase = true) ||
+                    decision.urlOrQuery.contains("ONION", ignoreCase = true)
+                val mode = if (wantTor) BrowserMode.TOR_ONION else BrowserMode.SURFACE
+                switchBrowserMode(mode)
+                delay(500L)
+                true to "Switched mode to ${mode.name}"
+            }
+
+            AgentActionType.SET_PRIVACY_SHIELD -> {
+                val key = decision.urlOrQuery.trim().uppercase()
+                val enable = decision.toggleValue
+                when (key) {
+                    "MAX_PRIVACY" -> applyPrivacyPreset(maximumPrivacy = true)
+                    "DEFAULT_PRIVACY" -> applyPrivacyPreset(maximumPrivacy = false)
+                    "NOSCRIPT" -> setNoScript(enable)
+                    "ADBLOCK" -> setTrackerBlocker(enable)
+                    "WEBRTC" -> setWebRtcLeakProtection(enable)
+                    "HTTPS" -> setHttpsEverywhere(enable)
+                    "FINGERPRINT" -> setFingerprintRandomization(enable)
+                    "DARK_THEME" -> setForceDarkTheme(enable)
+                    "BG_MEDIA" -> setBackgroundMediaPlayback(enable)
+                    else -> applyPrivacyPreset(maximumPrivacy = enable)
+                }
+                delay(450L)
+                true to "Updated setting $key = $enable"
+            }
+
+            AgentActionType.BOOKMARK_PAGE -> {
+                toggleBookmarkCurrentPage()
+                true to "Updated page bookmark"
+            }
+
+            AgentActionType.OPEN_TRADE_PILOT -> {
+                _uiState.update { state ->
+                    state.copy(
+                        tradePilot = state.tradePilot.copy(isPanelExpanded = true),
+                    )
+                }
+                true to "Opened AI Trade Pilot HUD"
+            }
+
+            AgentActionType.WAIT -> {
+                delay(2000L)
+                true to "Waited 2s for page response"
+            }
+
+            AgentActionType.DONE -> true to "Done"
+        }
+    }
+
+    private fun formatAgentActionLabel(decision: AgentStepDecision): String {
+        return when (decision.action) {
+            AgentActionType.OPEN_URL -> "Open ${decision.urlOrQuery.take(32)}"
+            AgentActionType.SEARCH_WEB -> "Search \"${decision.urlOrQuery.take(28)}\""
+            AgentActionType.NEW_TAB -> "New Tab"
+            AgentActionType.GO_BACK -> "Back"
+            AgentActionType.GO_FORWARD -> "Forward"
+            AgentActionType.RELOAD -> "Reload"
+            AgentActionType.CLICK_ELEMENT -> "Click #${decision.targetIndex ?: "?"}"
+            AgentActionType.TYPE_TEXT -> "Type \"${decision.textValue.take(20)}\""
+            AgentActionType.SCROLL_PAGE -> "Scroll ${decision.scrollDirection}"
+            AgentActionType.SWITCH_MODE -> "Mode: ${decision.urlOrQuery}"
+            AgentActionType.SET_PRIVACY_SHIELD -> "Shield: ${decision.urlOrQuery}=${decision.toggleValue}"
+            AgentActionType.BOOKMARK_PAGE -> "Bookmark"
+            AgentActionType.OPEN_TRADE_PILOT -> "Trade Pilot"
+            AgentActionType.WAIT -> "Wait"
+            AgentActionType.DONE -> "Done"
+        }
+    }
+
+    private suspend fun waitForTabLoadSettled(tabId: String, timeoutMs: Long = 4200L) {
+        delay(450L)
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val tab = _uiState.value.tabs.firstOrNull { it.id == tabId } ?: break
+            if (!tab.isLoading && tab.progress >= 90) {
+                delay(350L)
+                break
+            }
+            delay(250L)
+        }
+    }
+
+    private suspend fun captureAutonomousSnapshotSuspend(
+        tabId: String,
+        includeScreenshot: Boolean,
+    ): Triple<String, List<AgentDomElement>, android.graphics.Bitmap?> =
+        suspendCancellableCoroutine { cont ->
+            webViewPool.captureAutonomousAgentSnapshot(tabId, includeScreenshot) { text, elements, bmp ->
+                if (cont.isActive) {
+                    cont.resume(Triple(text, elements, bmp))
+                } else {
+                    runCatching { bmp?.recycle() }
+                }
+            }
+        }
+
+    private suspend fun clickDomOrTouchSuspend(tabId: String, normX: Float, normY: Float): Boolean =
+        suspendCancellableCoroutine { cont ->
+            webViewPool.clickDomOrTouch(tabId, normX, normY) { ok ->
+                if (cont.isActive) cont.resume(ok)
+            }
+        }
+
+    private suspend fun executeDomTypeTextSuspend(
+        tabId: String,
+        normX: Float,
+        normY: Float,
+        text: String,
+        submitAfterType: Boolean,
+    ): Boolean = suspendCancellableCoroutine { cont ->
+        webViewPool.executeDomTypeText(tabId, normX, normY, text, submitAfterType) { ok ->
+            if (cont.isActive) cont.resume(ok)
+        }
+    }
+
+    private suspend fun executeDomScrollSuspend(tabId: String, direction: String): Boolean =
+        suspendCancellableCoroutine { cont ->
+            webViewPool.executeDomScroll(tabId, direction) { ok ->
+                if (cont.isActive) cont.resume(ok)
+            }
+        }
+
     // WebViewEventCallbacks
     override fun onPageStarted(tabId: String, url: String) {
         updateTab(tabId) { tab ->
@@ -2886,6 +3591,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val previous = _popupWebView.value
         if (previous != null && previous !== popupWebView) {
             runCatching {
+                (previous as? BackgroundCapableWebView)?.dismissActiveActionMode()
+                previous.clearFocus()
                 (previous.parent as? ViewGroup)?.removeView(previous)
                 previous.stopLoading()
                 previous.destroy()
@@ -2899,6 +3606,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             dismissPopupWebView()
         } else {
             runCatching {
+                (popupWebView as? BackgroundCapableWebView)?.dismissActiveActionMode()
+                popupWebView.clearFocus()
                 (popupWebView.parent as? ViewGroup)?.removeView(popupWebView)
                 popupWebView.stopLoading()
                 popupWebView.destroy()
@@ -2913,6 +3622,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val active = _popupWebView.value ?: return
         _popupWebView.value = null
         runCatching {
+            (active as? BackgroundCapableWebView)?.dismissActiveActionMode()
+            active.clearFocus()
             (active.parent as? ViewGroup)?.removeView(active)
             active.stopLoading()
             active.destroy()
@@ -2938,6 +3649,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     override fun onCleared() {
         tradeAutoPilotJob?.cancel()
         pendingOutcomeJob?.cancel()
+        autonomousAgentJob?.cancel()
         unlockedVaultKey = null
         sessionMonitorSyncService?.stop()
         dismissPopupWebView()

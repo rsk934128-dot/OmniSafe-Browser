@@ -11,6 +11,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import com.example.ui.components.ProvideSafeTextToolbar
 
 @Immutable
 data class ShieldExtendedColors(
@@ -165,11 +166,13 @@ fun OnionShieldTheme(
     }
 
     CompositionLocalProvider(LocalShieldColors provides extendedColors) {
-        MaterialTheme(
-            colorScheme = colorScheme,
-            typography = OnionShieldTypography,
-            shapes = OnionShieldShapes,
-            content = content,
-        )
+        ProvideSafeTextToolbar {
+            MaterialTheme(
+                colorScheme = colorScheme,
+                typography = OnionShieldTypography,
+                shapes = OnionShieldShapes,
+                content = content,
+            )
+        }
     }
 }

@@ -291,6 +291,10 @@ class MainActivity : FragmentActivity() {
                             extractPageSnippet = { tabId, callback ->
                                 browserViewModel.webViewPool.extractPageTextSnippet(tabId, callback)
                             },
+                            onRunAutonomousTask = { taskPrompt ->
+                                browserViewModel.startAutonomousTask(taskPrompt)
+                                navController.popBackStack()
+                            },
                             onNavigateBack = { navController.popBackStack() },
                         )
                     }

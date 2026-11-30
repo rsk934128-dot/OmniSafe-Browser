@@ -30,6 +30,7 @@ import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
+import com.example.browser.BackgroundCapableWebView
 import com.example.browser.TrackerAndUrlEngine
 import com.example.data.ABOUT_START_URL
 import java.util.concurrent.Executor
@@ -102,6 +103,8 @@ fun BrowserWebView(
             onDispose {
                 runCatching { CookieManager.getInstance().flush() }
                 managedWebView?.let { wv ->
+                    (wv as? BackgroundCapableWebView)?.dismissActiveActionMode()
+                    wv.clearFocus()
                     (wv.parent as? ViewGroup)?.removeView(wv)
                     wv.stopLoading()
                     wv.clearHistory()
@@ -167,6 +170,10 @@ fun BrowserWebView(
                     }
                 }
             },
+            onRelease = { webView ->
+                (webView as? BackgroundCapableWebView)?.dismissActiveActionMode()
+                webView.clearFocus()
+            },
             modifier = modifier
                 .fillMaxSize()
                 .testTag("webview_viewport"),
@@ -181,7 +188,8 @@ private fun createStandaloneHardenedWebView(
     onGpuRendererEvicted: () -> Unit,
     onUrlUpgraded: ((String) -> Unit)?,
 ): WebView {
-    return WebView(context).apply {
+    return BackgroundCapableWebView(context).apply {
+        keepMediaAliveInBackground = false
         layoutParams = ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -240,6 +248,8 @@ private fun createStandaloneHardenedWebView(
                     onGpuRendererEvicted()
                 }
                 if (view != null) {
+                    (view as? BackgroundCapableWebView)?.dismissActiveActionMode()
+                    view.clearFocus()
                     (view.parent as? ViewGroup)?.removeView(view)
                     view.destroy()
                 }

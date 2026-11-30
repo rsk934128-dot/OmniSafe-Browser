@@ -48,6 +48,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
@@ -69,10 +71,13 @@ import com.example.ui.theme.LocalShieldColors
 fun AiConnectionSetupDialog(
     onDismiss: () -> Unit,
     onSavedOrUpdated: () -> Unit = {},
+    onKeySavedSuccess: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val shieldColors = LocalShieldColors.current
+    val parentFocusManager = LocalFocusManager.current
+    val parentTextToolbar = LocalTextToolbar.current
 
     val hasPersonalKey by UserGeminiKeyStore.hasPersonalKeyFlow.collectAsStateWithLifecycle()
     val preferPersonalKey by UserGeminiKeyStore.preferPersonalKeyFlow.collectAsStateWithLifecycle()
@@ -83,19 +88,31 @@ fun AiConnectionSetupDialog(
     var statusMessage by remember { mutableStateOf<String?>(null) }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            parentFocusManager.clearFocus(force = true)
+            parentTextToolbar.hide()
+            onDismiss()
+        },
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 20.dp)
-                .testTag("ai_connection_setup_dialog"),
-            shape = RoundedCornerShape(18.dp),
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, shieldColors.surfaceAccent.copy(alpha = 0.55f)),
-            tonalElevation = 6.dp,
-        ) {
+        ProvideSafeTextToolbar {
+            val dialogFocusManager = LocalFocusManager.current
+            val dialogTextToolbar = LocalTextToolbar.current
+            val closeSafely = {
+                dialogFocusManager.clearFocus(force = true)
+                dialogTextToolbar.hide()
+                onDismiss()
+            }
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 20.dp)
+                    .testTag("ai_connection_setup_dialog"),
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, shieldColors.surfaceAccent.copy(alpha = 0.55f)),
+                tonalElevation = 6.dp,
+            ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -126,7 +143,7 @@ fun AiConnectionSetupDialog(
                         )
                     }
                     IconButton(
-                        onClick = onDismiss,
+                        onClick = closeSafely,
                         modifier = Modifier
                             .size(40.dp)
                             .testTag("ai_setup_close_button"),
@@ -192,28 +209,42 @@ fun AiConnectionSetupDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "Get a free key at aistudio.google.com/apikey",
+                        text = "Get a key or manage project billing in AI Studio",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
                     )
-                    TextButton(
-                        onClick = {
-                            runCatching {
-                                context.startActivity(
-                                    Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey")),
-                                )
-                            }
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                            contentDescription = null,
-                            modifier = Modifier.size(15.dp),
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text("Get Key", style = MaterialTheme.typography.labelMedium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        TextButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/billing")),
+                                    )
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Text("Billing", style = MaterialTheme.typography.labelMedium)
+                        }
+                        TextButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey")),
+                                    )
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("Get Key", style = MaterialTheme.typography.labelMedium)
+                        }
                     }
                 }
 
@@ -256,6 +287,9 @@ fun AiConnectionSetupDialog(
                                 apiKeyInput = ""
                                 statusMessage = "Personal Gemini API Key saved securely on device."
                                 onSavedOrUpdated()
+                                dialogFocusManager.clearFocus(force = true)
+                                dialogTextToolbar.hide()
+                                onKeySavedSuccess()
                             } else {
                                 statusMessage = "Enter a valid non-empty Gemini API key."
                             }
@@ -437,6 +471,7 @@ fun AiConnectionSetupDialog(
                     )
                 }
             }
+        }
         }
     }
 }

@@ -3,6 +3,9 @@ package com.example.data.repository
 import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
+import com.example.browser.AgentStepDecision
+import com.example.browser.AutonomousAgentEngine
+import com.example.browser.BrowserAgentObservation
 import com.example.browser.PendingTradeSnapshot
 import com.example.browser.TradeDecision
 import com.example.browser.TradeLearningEngine
@@ -111,6 +114,14 @@ open class GeminiShieldRepository {
         createTradeOutcomeVisionModel(FALLBACK_MODEL_NAME)
     }
 
+    private val agentPlannerModel by lazy {
+        createAgentPlannerModel(MODEL_NAME)
+    }
+
+    private val fallbackAgentPlannerModel by lazy {
+        createAgentPlannerModel(FALLBACK_MODEL_NAME)
+    }
+
     private fun createChatModel(modelName: String) =
         Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
             modelName = modelName,
@@ -150,6 +161,18 @@ open class GeminiShieldRepository {
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
                 responseSchema = TRADE_OUTCOME_SCHEMA
+            },
+        )
+
+    private fun createAgentPlannerModel(modelName: String) =
+        Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
+            modelName = modelName,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = AGENT_STEP_SCHEMA
+            },
+            systemInstruction = content {
+                text(AutonomousAgentEngine.AGENT_SYSTEM_INSTRUCTION)
             },
         )
 
@@ -222,7 +245,7 @@ open class GeminiShieldRepository {
                 throw e
             } catch (e: Exception) {
                 if (emittedAny) return@flow
-                if (personalCfg != null && isAppCheckOrAttestationError(e)) {
+                if (personalCfg != null && requiresUserAiConnectionAction(e)) {
                     val reply = personalRestClient.generateChatReply(
                         apiKey = personalCfg.first,
                         history = history,
@@ -232,7 +255,10 @@ open class GeminiShieldRepository {
                     emit(reply)
                     return@flow
                 }
-                if (!isTransientHighDemandError(e) || attemptIdx == plan.lastIndex) {
+                val canSwitchModelOnBillingError = isProjectFreeTierOrBillingError(e) &&
+                    attemptIdx < plan.lastIndex &&
+                    plan[attemptIdx + 1].first !== candidate
+                if (!canSwitchModelOnBillingError && (!isTransientHighDemandError(e) || attemptIdx == plan.lastIndex)) {
                     throw e
                 }
                 lastError = e
@@ -293,13 +319,16 @@ open class GeminiShieldRepository {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (personalCfg != null && isAppCheckOrAttestationError(e)) {
+                if (personalCfg != null && requiresUserAiConnectionAction(e)) {
                     return personalRestClient.runStructuredPrivacyAudit(
                         apiKey = personalCfg.first,
                         pageContext = pageContext,
                     )
                 }
-                if (!isTransientHighDemandError(e) || attemptIdx == plan.lastIndex) {
+                val canSwitchModelOnBillingError = isProjectFreeTierOrBillingError(e) &&
+                    attemptIdx < plan.lastIndex &&
+                    plan[attemptIdx + 1].first !== candidate
+                if (!canSwitchModelOnBillingError && (!isTransientHighDemandError(e) || attemptIdx == plan.lastIndex)) {
                     throw e
                 }
                 lastError = e
@@ -399,7 +428,7 @@ open class GeminiShieldRepository {
                     throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "Trade vision attempt ${attemptIdx + 1} failed: ${e::class.java.simpleName}: ${e.message}")
-                    if (personalCfg != null && isAppCheckOrAttestationError(e)) {
+                    if (personalCfg != null && requiresUserAiConnectionAction(e)) {
                         return personalRestClient.analyzeScreenForTradeSignal(
                             apiKey = personalCfg.first,
                             screenshot = primaryScaled,
@@ -409,7 +438,10 @@ open class GeminiShieldRepository {
                             learningContext = learningContext,
                         )
                     }
-                    if (!isTransientHighDemandError(e) || attemptIdx == plan.lastIndex) {
+                    val canSwitchModelOnBillingError = isProjectFreeTierOrBillingError(e) &&
+                        candidate === tradeVisionModel &&
+                        attemptIdx < plan.lastIndex
+                    if (!canSwitchModelOnBillingError && (!isTransientHighDemandError(e) || attemptIdx == plan.lastIndex)) {
                         throw e
                     }
                     lastError = e
@@ -459,7 +491,7 @@ open class GeminiShieldRepository {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    if (personalCfg != null && isAppCheckOrAttestationError(e)) {
+                    if (personalCfg != null && requiresUserAiConnectionAction(e)) {
                         return personalRestClient.verifyTradeOutcomeWithVision(
                             apiKey = personalCfg.first,
                             screenshot = scaled,
@@ -477,6 +509,103 @@ open class GeminiShieldRepository {
         } finally {
             if (scaled !== screenshot) {
                 runCatching { scaled.recycle() }
+            }
+        }
+    }
+
+    open suspend fun planNextAutonomousAgentStep(
+        userGoal: String,
+        observation: BrowserAgentObservation,
+        screenshot: Bitmap?,
+        stepNumber: Int,
+        maxSteps: Int,
+    ): AgentStepDecision {
+        val personalCfg = resolvePersonalKeyConfig()
+        if (personalCfg != null && personalCfg.second) {
+            return personalRestClient.planNextAutonomousAgentStep(
+                apiKey = personalCfg.first,
+                userGoal = userGoal,
+                observation = observation,
+                screenshot = screenshot,
+                stepNumber = stepNumber,
+                maxSteps = maxSteps,
+            )
+        }
+
+        val scaledBitmap = screenshot?.let { downscaleBitmapIfNeeded(it, MAX_PRIOR_FRAME_PX) }
+        val prompt = AutonomousAgentEngine.buildAgentStepPrompt(
+            userGoal = userGoal,
+            observation = observation,
+            stepNumber = stepNumber,
+            maxSteps = maxSteps,
+        )
+
+        try {
+            val multimodalPayload = content {
+                if (scaledBitmap != null) {
+                    image(scaledBitmap)
+                }
+                text(prompt)
+            }
+            val textOnlyPayload = content {
+                text(prompt)
+            }
+            val plan = if (scaledBitmap != null) {
+                listOf(
+                    Triple(agentPlannerModel, multimodalPayload, 40_000L),
+                    Triple(fallbackAgentPlannerModel, multimodalPayload, 40_000L),
+                    Triple(fallbackAgentPlannerModel, textOnlyPayload, 35_000L),
+                )
+            } else {
+                listOf(
+                    Triple(agentPlannerModel, textOnlyPayload, 35_000L),
+                    Triple(fallbackAgentPlannerModel, textOnlyPayload, 35_000L),
+                )
+            }
+
+            var lastError: Exception? = null
+            for ((idx, step) in plan.withIndex()) {
+                val (candidate, payload, timeoutMs) = step
+                try {
+                    val jsonText = withTimeout(timeoutMs) {
+                        candidate.generateContent(payload).text
+                    }
+                    if (!jsonText.isNullOrBlank()) {
+                        return AutonomousAgentEngine.parseAgentStepDecisionJson(jsonText)
+                    }
+                    if (idx < plan.lastIndex) delay(700L)
+                } catch (e: TimeoutCancellationException) {
+                    if (!currentCoroutineContext().isActive) throw e
+                    lastError = e
+                    if (idx == plan.lastIndex) throw e
+                    delay(700L)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (personalCfg != null && requiresUserAiConnectionAction(e)) {
+                        return personalRestClient.planNextAutonomousAgentStep(
+                            apiKey = personalCfg.first,
+                            userGoal = userGoal,
+                            observation = observation,
+                            screenshot = scaledBitmap,
+                            stepNumber = stepNumber,
+                            maxSteps = maxSteps,
+                        )
+                    }
+                    val canSwitchModelOnBillingError = isProjectFreeTierOrBillingError(e) &&
+                        candidate === agentPlannerModel &&
+                        idx < plan.lastIndex
+                    if (!canSwitchModelOnBillingError && (!isTransientHighDemandError(e) || idx == plan.lastIndex)) {
+                        throw e
+                    }
+                    lastError = e
+                    delay(800L)
+                }
+            }
+            throw lastError ?: IllegalStateException("Autonomous AI planner returned an empty response.")
+        } finally {
+            if (scaledBitmap != null && scaledBitmap !== screenshot) {
+                runCatching { scaledBitmap.recycle() }
             }
         }
     }
@@ -532,9 +661,46 @@ open class GeminiShieldRepository {
                 combinedMsg.contains("token is invalid")
         }
 
+        fun isProjectFreeTierOrBillingError(error: Throwable): Boolean {
+            val combinedMsg = generateSequence(error) { it.cause }
+                .flatMap { err ->
+                    sequenceOf(
+                        err::class.java.simpleName.lowercase(),
+                        err.message?.lowercase().orEmpty(),
+                    )
+                }
+                .joinToString(" ")
+            return combinedMsg.contains("free tier is not available") ||
+                (combinedMsg.contains("free tier") && (combinedMsg.contains("not available") || combinedMsg.contains("unavailable"))) ||
+                combinedMsg.contains("project-unavailable") ||
+                combinedMsg.contains("set up billing") ||
+                combinedMsg.contains("upgrade to the paid tier") ||
+                combinedMsg.contains("aistudio.google.com/billing") ||
+                combinedMsg.contains("billing is not enabled") ||
+                combinedMsg.contains("enable billing")
+        }
+
+        fun isInvalidApiKeyError(error: Throwable): Boolean {
+            val combinedMsg = generateSequence(error) { it.cause }
+                .flatMap { err ->
+                    sequenceOf(
+                        err::class.java.simpleName.lowercase(),
+                        err.message?.lowercase().orEmpty(),
+                    )
+                }
+                .joinToString(" ")
+            return (combinedMsg.contains("api key") || combinedMsg.contains("api_key")) &&
+                (combinedMsg.contains("invalid") || combinedMsg.contains("not valid") || combinedMsg.contains("expired") || combinedMsg.contains("unauthorized"))
+        }
+
+        fun requiresUserAiConnectionAction(error: Throwable): Boolean =
+            isAppCheckOrAttestationError(error) ||
+                isProjectFreeTierOrBillingError(error) ||
+                isInvalidApiKeyError(error)
+
         fun isTransientHighDemandError(error: Throwable): Boolean {
             if (error is TimeoutCancellationException || error is java.net.SocketTimeoutException) return true
-            if (isAppCheckOrAttestationError(error)) return false
+            if (requiresUserAiConnectionAction(error)) return false
             val className = error::class.java.simpleName.lowercase()
             if (className.contains("serviceunavailable") || className.contains("quotaexceeded")) {
                 return true
@@ -625,6 +791,62 @@ open class GeminiShieldRepository {
                 ),
                 "lessonLearned" to Schema.string(
                     description = "Concise 1-sentence technical reflection: why the entry worked or what chart mistake caused the loss so future trades avoid repeating it",
+                ),
+            ),
+        )
+
+        val AGENT_STEP_SCHEMA = Schema.obj(
+            properties = mapOf(
+                "action" to Schema.enumeration(
+                    values = listOf(
+                        "OPEN_URL",
+                        "SEARCH_WEB",
+                        "NEW_TAB",
+                        "GO_BACK",
+                        "GO_FORWARD",
+                        "RELOAD",
+                        "CLICK_ELEMENT",
+                        "TYPE_TEXT",
+                        "SCROLL_PAGE",
+                        "SWITCH_MODE",
+                        "SET_PRIVACY_SHIELD",
+                        "BOOKMARK_PAGE",
+                        "OPEN_TRADE_PILOT",
+                        "WAIT",
+                        "DONE",
+                    ),
+                    description = "The single concrete next browser or privacy action to execute right now, or DONE when finished",
+                ),
+                "thought" to Schema.string(
+                    description = "Concise 1-sentence explanation of why you are taking this step (in the user's language)",
+                ),
+                "targetIndex" to Schema.integer(
+                    description = "DOM element index [0..N] from the interactive list for CLICK_ELEMENT or TYPE_TEXT, or -1 if not using an index",
+                ),
+                "textValue" to Schema.string(
+                    description = "Text to type when action is TYPE_TEXT, otherwise empty string",
+                ),
+                "urlOrQuery" to Schema.string(
+                    description = "Target URL/search query for OPEN_URL/SEARCH_WEB/NEW_TAB, mode ('TOR_ONION'|'SURFACE') for SWITCH_MODE, or setting key for SET_PRIVACY_SHIELD",
+                ),
+                "toggleValue" to Schema.boolean(
+                    description = "Boolean enable/disable flag when action is SET_PRIVACY_SHIELD",
+                ),
+                "scrollDirection" to Schema.enumeration(
+                    values = listOf("DOWN", "UP", "TOP", "BOTTOM"),
+                    description = "Scroll direction when action is SCROLL_PAGE",
+                ),
+                "normalizedX" to Schema.double(
+                    description = "Viewport X coordinate (0.0 to 1.0) fallback for CLICK_ELEMENT/TYPE_TEXT",
+                ),
+                "normalizedY" to Schema.double(
+                    description = "Viewport Y coordinate (0.0 to 1.0) fallback for CLICK_ELEMENT/TYPE_TEXT",
+                ),
+                "submitAfterType" to Schema.boolean(
+                    description = "Whether to press Enter / submit form after TYPE_TEXT",
+                ),
+                "finalAnswer" to Schema.string(
+                    description = "Final clear summary/answer for the user when action is DONE (in the user's language)",
                 ),
             ),
         )

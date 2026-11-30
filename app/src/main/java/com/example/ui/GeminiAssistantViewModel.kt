@@ -136,7 +136,7 @@ class GeminiAssistantViewModel(
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Gemini chat streaming inference failed", e)
-                val needsSetup = GeminiShieldRepository.isAppCheckOrAttestationError(e)
+                val needsSetup = GeminiShieldRepository.requiresUserAiConnectionAction(e)
                 _uiState.value = GeminiUiState.Error(
                     message = formatUserFacingError(e, "Failed to reach Gemini via Firebase AI Logic."),
                     canRetry = true,
@@ -204,7 +204,7 @@ class GeminiAssistantViewModel(
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Structured page audit failed", e)
-                val needsSetup = GeminiShieldRepository.isAppCheckOrAttestationError(e)
+                val needsSetup = GeminiShieldRepository.requiresUserAiConnectionAction(e)
                 _uiState.value = GeminiUiState.Error(
                     message = formatUserFacingError(e, "Unable to analyze this page with Gemini."),
                     canRetry = true,
@@ -249,6 +249,8 @@ class GeminiAssistantViewModel(
     private fun formatUserFacingError(error: Exception, fallback: String): String {
         val raw = error.localizedMessage?.trim().orEmpty().ifBlank { fallback }
         return when {
+            GeminiShieldRepository.isProjectFreeTierOrBillingError(error) ->
+                "Gemini API free tier is unavailable for this Firebase project. Enable billing at aistudio.google.com/billing or tap \"Connect AI Key\" to use a Gemini API key from an active project."
             GeminiShieldRepository.isAppCheckOrAttestationError(error) ->
                 "Firebase App Check rejected this installed APK (HTTP 403). Tap \"Connect AI Key\" above to add a free personal Gemini API key or apply a Debug Token."
             GeminiShieldRepository.isTransientHighDemandError(error) ->

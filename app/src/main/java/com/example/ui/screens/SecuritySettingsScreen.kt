@@ -80,6 +80,7 @@ import com.example.ui.components.BatteryOptimizationCard
 import com.example.ui.components.CircuitDiagnosticSheet
 import com.example.ui.components.CircuitPrivacyLevelCard
 import com.example.ui.components.CustomExceptionsAndAdBlockCard
+import com.example.ui.components.DeveloperIdentityCard
 import com.example.ui.components.LegalDisclaimerCard
 import com.example.ui.components.SearchEngineCard
 import com.example.ui.components.TorProxyRoutingCard
@@ -443,6 +444,13 @@ fun SecuritySettingsScreen(
 
             item {
                 LegalDisclaimerCard(onOpenDisclaimer = viewModel::openDisclaimer)
+            }
+
+            item {
+                DeveloperIdentityCard(
+                    accentColor = shieldColors.secureGreen,
+                    modifier = Modifier.widthIn(max = 640.dp),
+                )
             }
         }
     }

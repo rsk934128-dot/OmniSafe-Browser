@@ -2,6 +2,7 @@ package com.example
 
 import com.example.browser.DetectedTradeButton
 import com.example.browser.DownloadFileHelper
+import com.example.browser.OnDeviceTradeSignalEngine
 import com.example.browser.PrivacyScripts
 import com.example.browser.TradeDecision
 import com.example.browser.TradeDomSnapshot
@@ -275,6 +276,16 @@ class ExampleUnitTest {
         assertTrue(GeminiShieldRepository.isTransientHighDemandError(RuntimeException("HTTP 503 Service Unavailable")))
         assertTrue(GeminiShieldRepository.isTransientHighDemandError(RuntimeException("The service is currently unavailable.")))
         assertTrue(GeminiShieldRepository.isTransientHighDemandError(java.net.SocketTimeoutException("read timed out")))
+
+        val billingError = RuntimeException(
+            "The Gemini API free tier is not available for this project. To use the Gemini API, " +
+                "please set up billing to upgrade to the paid tier at https://aistudio.google.com/billing. " +
+                "For more information, see https://ai.google.dev/gemini-api/docs/troubleshooting#project-unavailable.",
+        )
+        assertTrue(GeminiShieldRepository.isProjectFreeTierOrBillingError(billingError))
+        assertTrue(GeminiShieldRepository.requiresUserAiConnectionAction(billingError))
+        assertFalse(GeminiShieldRepository.isAppCheckOrAttestationError(billingError))
+        assertFalse(GeminiShieldRepository.isTransientHighDemandError(billingError))
     }
 
     @Test
@@ -488,5 +499,208 @@ class ExampleUnitTest {
         assertTrue(trickyCsv.contains("\"BTC, \"\"USD\"\"\""))
         assertTrue(trickyCsv.contains("\"Clean breakout, then retest\""))
         assertTrue(TradeLearningEngine.buildCsvExportFileName(0L).endsWith(".csv"))
+    }
+
+    @Test
+    fun developerProfile_exposesCreatorIdentityAndValidContactUris() {
+        assertEquals("SHEIKH FARID", com.example.ui.components.DeveloperProfile.NAME)
+        assertEquals("SF", com.example.ui.components.DeveloperProfile.INITIALS)
+        assertEquals("+8801761869921", com.example.ui.components.DeveloperProfile.PHONE)
+        assertEquals("rubels1k994@gmail.com", com.example.ui.components.DeveloperProfile.EMAIL)
+        assertEquals("tel:+8801761869921", com.example.ui.components.DeveloperProfile.buildDialUriString())
+        assertTrue(com.example.ui.components.DeveloperProfile.formattedSummary().contains("SHEIKH FARID"))
+        assertTrue(com.example.ui.components.DeveloperProfile.formattedSummary().contains("+8801761869921"))
+        assertTrue(com.example.ui.components.DeveloperProfile.formattedSummary().contains("rubels1k994@gmail.com"))
+    }
+
+    @Test
+    fun autonomousAgentEngine_parsesDomElementsAndStepDecisionsCleanly() {
+        val rawDom = "\"[{\\\"index\\\":0,\\\"tag\\\":\\\"input\\\",\\\"role\\\":\\\"\\\",\\\"text\\\":\\\"Search YouTube\\\",\\\"inputType\\\":\\\"search\\\",\\\"value\\\":\\\"\\\",\\\"normX\\\":0.48,\\\"normY\\\":0.12,\\\"isEditable\\\":true},{\\\"index\\\":1,\\\"tag\\\":\\\"button\\\",\\\"role\\\":\\\"button\\\",\\\"text\\\":\\\"Sign in\\\",\\\"inputType\\\":\\\"\\\",\\\"value\\\":\\\"\\\",\\\"normX\\\":0.88,\\\"normY\\\":0.12,\\\"isEditable\\\":false}]\""
+        val elements = com.example.browser.AutonomousAgentEngine.parseDomElementsJson(rawDom)
+        assertEquals(2, elements.size)
+        assertTrue(elements[0].isEditable)
+        assertEquals("Search YouTube", elements[0].text)
+        assertEquals(0.48f, elements[0].normX, 0.001f)
+        assertFalse(elements[1].isEditable)
+
+        val stepJson = """
+            {
+              "action": "TYPE_TEXT",
+              "thought": "Typing query into the search field.",
+              "targetIndex": 0,
+              "textValue": "Bangla Lo-Fi",
+              "urlOrQuery": "",
+              "toggleValue": true,
+              "scrollDirection": "DOWN",
+              "normalizedX": 0.5,
+              "normalizedY": 0.5,
+              "submitAfterType": true,
+              "finalAnswer": ""
+            }
+        """.trimIndent()
+        val parsed = com.example.browser.AutonomousAgentEngine.parseAgentStepDecisionJson(stepJson)
+        assertEquals(com.example.browser.AgentActionType.TYPE_TEXT, parsed.action)
+        assertEquals(0, parsed.targetIndex)
+        assertEquals("Bangla Lo-Fi", parsed.textValue)
+        assertTrue(parsed.submitAfterType)
+
+        val (resolvedX, resolvedY) = com.example.browser.AutonomousAgentEngine.resolveElementCoordinates(parsed, elements)
+        assertEquals(0.48f, resolvedX, 0.001f)
+        assertEquals(0.12f, resolvedY, 0.001f)
+
+        val formattedDom = com.example.browser.AutonomousAgentEngine.formatDomElementsForPrompt(elements)
+        assertTrue(formattedDom.contains("[0] input[search]{EDITABLE} \"Search YouTube\""))
+        assertTrue(formattedDom.contains("[1] button(button) \"Sign in\""))
+    }
+
+    @Test
+    fun actionModeGuard_preventsDoubleFinishAndHandlesDestroyCallback() {
+        var delegateFinishCalls = 0
+        val fakeDelegate = object : android.view.ActionMode() {
+            override fun setTitle(title: CharSequence?) = Unit
+            override fun setTitle(resId: Int) = Unit
+            override fun setSubtitle(subtitle: CharSequence?) = Unit
+            override fun setSubtitle(resId: Int) = Unit
+            override fun setCustomView(view: android.view.View?) = Unit
+            override fun invalidate() = Unit
+            override fun finish() {
+                delegateFinishCalls += 1
+            }
+            override fun getMenu(): android.view.Menu? = null
+            override fun getTitle(): CharSequence? = null
+            override fun getSubtitle(): CharSequence? = null
+            override fun getCustomView(): android.view.View? = null
+            override fun getMenuInflater(): android.view.MenuInflater? = null
+        }
+
+        val guard = java.util.concurrent.atomic.AtomicBoolean(false)
+        val wrapper = com.example.ui.components.IdempotentActionMode(fakeDelegate, guard)
+        wrapper.finish()
+        wrapper.finish()
+        wrapper.finish()
+        assertEquals(1, delegateFinishCalls)
+
+        val secondGuard = java.util.concurrent.atomic.AtomicBoolean(false)
+        val secondWrapper = com.example.ui.components.IdempotentActionMode(fakeDelegate, secondGuard)
+        var destroyedNotified = false
+        val cb = com.example.ui.components.SafeActionModeCallback2(
+            delegate = object : android.view.ActionMode.Callback {
+                override fun onCreateActionMode(mode: android.view.ActionMode?, menu: android.view.Menu?) = true
+                override fun onPrepareActionMode(mode: android.view.ActionMode?, menu: android.view.Menu?) = false
+                override fun onActionItemClicked(mode: android.view.ActionMode?, item: android.view.MenuItem?) = false
+                override fun onDestroyActionMode(mode: android.view.ActionMode?) {
+                    destroyedNotified = true
+                }
+            },
+            onDestroyed = { secondGuard.set(true) },
+        )
+        cb.onDestroyActionMode(fakeDelegate)
+        assertTrue(destroyedNotified)
+        secondWrapper.finish()
+        assertEquals(1, delegateFinishCalls)
+    }
+
+    @Test
+    fun directDeviceFallback_handlesLocalCommandsAndLeavesOpenEndedAiToCloud() {
+        val obs = com.example.browser.BrowserAgentObservation(
+            url = "https://duckduckgo.com",
+            title = "DuckDuckGo",
+            isStartPage = false,
+            browserMode = com.example.data.BrowserMode.SURFACE,
+            torConnected = false,
+            trackersBlocked = 2,
+            scriptsBlocked = 1,
+            activeShieldSummary = "AdBlock",
+            openTabsCount = 1,
+            visibleText = "",
+            domElements = emptyList(),
+            recentSteps = emptyList(),
+        )
+        val openUrl = com.example.browser.AutonomousAgentEngine.tryPlanDirectDeviceFallbackStep("youtube.com ওপেন করো", obs)
+        assertEquals(com.example.browser.AgentActionType.OPEN_URL, openUrl?.action)
+        assertEquals("youtube.com", openUrl?.urlOrQuery)
+
+        val torSwitch = com.example.browser.AutonomousAgentEngine.tryPlanDirectDeviceFallbackStep("Tor চালু করো", obs)
+        assertEquals(com.example.browser.AgentActionType.SWITCH_MODE, torSwitch?.action)
+        assertEquals("TOR_ONION", torSwitch?.urlOrQuery)
+
+        val searchCmd = com.example.browser.AutonomousAgentEngine.tryPlanDirectDeviceFallbackStep("বাংলা খবর সার্চ করো", obs)
+        assertEquals(com.example.browser.AgentActionType.SEARCH_WEB, searchCmd?.action)
+        assertEquals("বাংলা খবর", searchCmd?.urlOrQuery)
+
+        val openEnded = com.example.browser.AutonomousAgentEngine.tryPlanDirectDeviceFallbackStep(
+            "এই ওয়েবপেজটি পড়ে বিস্তারিত সারাংশ বলো",
+            obs,
+        )
+        assertNull(openEnded)
+
+        val ranked = GeminiPersonalRestClient.pickRankedFlashModelNames(
+            """{"models":[{"name":"models/gemini-3.5-flash-lite","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-3.8-flash","supportedGenerationMethods":["generateContent"]}]}""",
+        )
+        assertEquals(listOf("gemini-3.8-flash", "gemini-3.5-flash-lite"), ranked)
+
+        val invalidKeyErr = RuntimeException("API key not valid. Please pass a valid API key.")
+        assertTrue(GeminiShieldRepository.isInvalidApiKeyError(invalidKeyErr))
+        assertTrue(GeminiShieldRepository.requiresUserAiConnectionAction(invalidKeyErr))
+        assertFalse(GeminiShieldRepository.isTransientHighDemandError(invalidKeyErr))
+    }
+
+    @Test
+    fun onDeviceTradeSignalEngine_evaluatesChartMomentumAndMissingControlsCleanly() {
+        val profile = TradeLearningProfile()
+        val noControls = OnDeviceTradeSignalEngine.evaluateTechnicalSignals(
+            telemetry = OnDeviceTradeSignalEngine.ChartPixelTelemetry(
+                validColumns = 24,
+                frameToFrameDeltaNorm = 0.05f,
+                slopeScore = 0.4f,
+                greenRatio = 0.7f,
+                redRatio = 0.3f,
+                rangePosition = 0.6f,
+            ),
+            learningProfile = profile,
+            hasChartControls = false,
+        )
+        assertEquals(TradeDecision.HOLD, noControls.decision)
+
+        val bullish = OnDeviceTradeSignalEngine.evaluateTechnicalSignals(
+            telemetry = OnDeviceTradeSignalEngine.ChartPixelTelemetry(
+                validColumns = 24,
+                frameToFrameDeltaNorm = 0.06f,
+                slopeScore = 0.45f,
+                greenRatio = 0.78f,
+                redRatio = 0.22f,
+                rangePosition = 0.74f,
+            ),
+            learningProfile = profile,
+            hasChartControls = true,
+            assetName = "EUR / USD (OTC)",
+            accountMode = "DEMO",
+        )
+        assertEquals(TradeDecision.BUY, bullish.decision)
+        assertTrue(bullish.confidence in 60..89)
+        assertTrue(bullish.reasoning.contains("On-device vision"))
+
+        val bearish = OnDeviceTradeSignalEngine.evaluateTechnicalSignals(
+            telemetry = OnDeviceTradeSignalEngine.ChartPixelTelemetry(
+                validColumns = 24,
+                frameToFrameDeltaNorm = -0.06f,
+                slopeScore = -0.45f,
+                greenRatio = 0.20f,
+                redRatio = 0.80f,
+                rangePosition = 0.20f,
+            ),
+            learningProfile = profile,
+            hasChartControls = true,
+            assetName = "EUR / USD (OTC)",
+            accountMode = "DEMO",
+        )
+        assertEquals(TradeDecision.SELL, bearish.decision)
+        assertTrue(bearish.confidence in 60..89)
+
+        val domLossHint = TradeLearningEngine.parseDomSnapshot(
+            """{"balanceText":"৳950.00","timerText":"00:00:30","outcomeHint":"LOSS","profitDelta":"-50.0"}""",
+        )
+        assertEquals("LOSS", domLossHint.outcomeHint)
+        assertEquals(-50.0, domLossHint.profitDelta ?: 0.0, 0.01)
     }
 }

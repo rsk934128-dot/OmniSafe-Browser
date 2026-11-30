@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -33,6 +35,7 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.Summarize
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -86,6 +89,7 @@ fun GeminiChatScreen(
     activeTab: BrowserTab,
     securityConfig: SecurityConfig,
     extractPageSnippet: (tabId: String, onResult: (String) -> Unit) -> Unit,
+    onRunAutonomousTask: (String) -> Unit = {},
     onNavigateBack: () -> Unit,
     assistantViewModel: GeminiAssistantViewModel = viewModel(),
 ) {
@@ -101,6 +105,7 @@ fun GeminiChatScreen(
     var pageSnippet by remember(activeTab.id, activeTab.url) { mutableStateOf("") }
     var attachPageContext by remember(activeTab.id, activeTab.url) { mutableStateOf(!activeTab.isStartPage) }
     var showAiSetupDialog by remember { mutableStateOf(false) }
+    var keySavedInDialog by remember { mutableStateOf(false) }
 
     val isBusy = uiState is GeminiUiState.Loading || uiState is GeminiUiState.Streaming
 
@@ -274,6 +279,26 @@ fun GeminiChatScreen(
                                 .weight(1f)
                                 .testTag("gemini_prompt_input"),
                         )
+                        OutlinedButton(
+                            onClick = {
+                                val task = promptInput.trim()
+                                if (task.isNotEmpty() && !isBusy) {
+                                    promptInput = ""
+                                    onRunAutonomousTask(task)
+                                }
+                            },
+                            enabled = promptInput.isNotBlank() && !isBusy,
+                            contentPadding = PaddingValues(horizontal = 10.dp),
+                            modifier = Modifier
+                                .height(52.dp)
+                                .testTag("gemini_auto_run_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SmartToy,
+                                contentDescription = stringResource(R.string.auto_ai_run),
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                         Button(
                             onClick = {
                                 if (promptInput.isNotBlank() && !isBusy) {
@@ -562,10 +587,10 @@ fun GeminiChatScreen(
                                         )
                                     }
                                 }
-                                Row(
+                                FlowRow(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End,
-                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     TextButton(
                                         onClick = { assistantViewModel.dismissError() },
@@ -574,8 +599,27 @@ fun GeminiChatScreen(
                                         Text("Dismiss")
                                     }
                                     if (state.requiresAiSetup) {
-                                        Spacer(Modifier.width(8.dp))
-                                        OutlinedButton(
+                                        TextButton(
+                                            onClick = {
+                                                runCatching {
+                                                    context.startActivity(
+                                                        Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/billing")),
+                                                    )
+                                                }
+                                            },
+                                            modifier = Modifier.testTag("gemini_open_billing_button"),
+                                        ) {
+                                            Text("Billing")
+                                        }
+                                        if (state.canRetry) {
+                                            OutlinedButton(
+                                                onClick = { assistantViewModel.retryLastRequest() },
+                                                modifier = Modifier.testTag("gemini_retry_button"),
+                                            ) {
+                                                Text("Retry")
+                                            }
+                                        }
+                                        Button(
                                             onClick = { showAiSetupDialog = true },
                                             modifier = Modifier.testTag("gemini_fix_ai_setup_button"),
                                         ) {
@@ -587,9 +631,7 @@ fun GeminiChatScreen(
                                             Spacer(Modifier.width(4.dp))
                                             Text("Connect AI Key")
                                         }
-                                    }
-                                    if (state.canRetry) {
-                                        Spacer(Modifier.width(8.dp))
+                                    } else if (state.canRetry) {
                                         Button(
                                             onClick = { assistantViewModel.retryLastRequest() },
                                             modifier = Modifier.testTag("gemini_retry_button"),
@@ -610,9 +652,25 @@ fun GeminiChatScreen(
 
     if (showAiSetupDialog) {
         AiConnectionSetupDialog(
-            onDismiss = { showAiSetupDialog = false },
+            onDismiss = {
+                showAiSetupDialog = false
+                if (keySavedInDialog && uiState is GeminiUiState.Error && UserGeminiKeyStore.hasApiKey(context)) {
+                    keySavedInDialog = false
+                    assistantViewModel.retryLastRequest()
+                } else {
+                    keySavedInDialog = false
+                }
+            },
             onSavedOrUpdated = {
                 assistantViewModel.attachAppContext(context.applicationContext)
+                keySavedInDialog = true
+            },
+            onKeySavedSuccess = {
+                showAiSetupDialog = false
+                keySavedInDialog = false
+                if (uiState is GeminiUiState.Error) {
+                    assistantViewModel.retryLastRequest()
+                }
             },
         )
     }

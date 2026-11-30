@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.os.SystemClock
+import android.view.ActionMode
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.PixelCopy
@@ -40,6 +41,8 @@ import androidx.webkit.WebViewFeature
 import com.example.data.BrowserMode
 import com.example.data.PendingDownloadRequest
 import com.example.data.SecurityConfig
+import com.example.ui.components.IdempotentActionMode
+import com.example.ui.components.SafeActionModeCallback2
 import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -68,6 +71,10 @@ internal class BackgroundCapableWebView(context: Context) : WebView(context) {
     @Volatile
     var keepMediaAliveInBackground: Boolean = true
 
+    private var activeActionMode: IdempotentActionMode? = null
+    private var activeRealActionMode: ActionMode? = null
+    private var activeActionModeFinished: AtomicBoolean? = null
+
     internal fun resolveEffectiveWindowVisibility(requestedVisibility: Int): Int =
         if (keepMediaAliveInBackground && requestedVisibility != View.VISIBLE) {
             View.VISIBLE
@@ -81,6 +88,50 @@ internal class BackgroundCapableWebView(context: Context) : WebView(context) {
 
     override fun onWindowVisibilityChanged(visibility: Int) {
         super.onWindowVisibilityChanged(resolveEffectiveWindowVisibility(visibility))
+    }
+
+    override fun startActionMode(callback: ActionMode.Callback?): ActionMode? =
+        startActionMode(callback, ActionMode.TYPE_PRIMARY)
+
+    override fun startActionMode(callback: ActionMode.Callback?, type: Int): ActionMode? {
+        if (callback == null || !isAttachedToWindow) return null
+        dismissActiveActionMode()
+        val finishedGuard = AtomicBoolean(false)
+        val wrappedCallback = SafeActionModeCallback2(
+            delegate = callback,
+            onDestroyed = { destroyedMode ->
+                finishedGuard.set(true)
+                if (activeRealActionMode === destroyedMode) {
+                    activeActionMode = null
+                    activeRealActionMode = null
+                    activeActionModeFinished = null
+                }
+            },
+        )
+        val realMode = runCatching { super.startActionMode(wrappedCallback, type) }.getOrNull() ?: return null
+        val wrappedMode = IdempotentActionMode(realMode, finishedGuard)
+        activeRealActionMode = realMode
+        activeActionMode = wrappedMode
+        activeActionModeFinished = finishedGuard
+        return wrappedMode
+    }
+
+    fun dismissActiveActionMode() {
+        val current = activeActionMode
+        val guard = activeActionModeFinished
+        activeActionMode = null
+        activeRealActionMode = null
+        activeActionModeFinished = null
+        if (current != null && guard != null && !guard.get() && isAttachedToWindow) {
+            current.finish()
+        } else {
+            guard?.set(true)
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        dismissActiveActionMode()
+        super.onDetachedFromWindow()
     }
 }
 
@@ -160,6 +211,8 @@ class WebViewPool(
         contextWrappers.remove(tabId)?.baseContext = appContext
         pool.remove(tabId)?.let { wv ->
             runCatching {
+                (wv as? BackgroundCapableWebView)?.dismissActiveActionMode()
+                wv.clearFocus()
                 (wv.parent as? ViewGroup)?.removeView(wv)
                 wv.stopLoading()
                 wv.clearHistory()
@@ -458,6 +511,197 @@ class WebViewPool(
         }
     }
 
+    fun captureAutonomousAgentSnapshot(
+        tabId: String,
+        includeScreenshot: Boolean,
+        onResult: (visibleText: String, elements: List<AgentDomElement>, screenshot: Bitmap?) -> Unit,
+    ) {
+        val wv = pool[tabId]
+        if (wv == null) {
+            onResult("", emptyList(), null)
+            return
+        }
+        mainHandler.post {
+            val viewW = wv.width
+            val viewH = wv.height
+            val completed = AtomicBoolean(false)
+            val fallbackRunnable = Runnable {
+                if (completed.compareAndSet(false, true)) {
+                    onResult("", emptyList(), null)
+                }
+            }
+            mainHandler.postDelayed(fallbackRunnable, 2200L)
+
+            fun finishSnapshot(text: String, elements: List<AgentDomElement>) {
+                if (!includeScreenshot || viewW <= 0 || viewH <= 0) {
+                    if (completed.compareAndSet(false, true)) {
+                        mainHandler.removeCallbacks(fallbackRunnable)
+                        onResult(text, elements, null)
+                    }
+                    return
+                }
+                val scale = (640f / maxOf(viewW, viewH).toFloat()).coerceAtMost(1f)
+                val targetW = (viewW * scale).toInt().coerceAtLeast(1)
+                val targetH = (viewH * scale).toInt().coerceAtLeast(1)
+                val window = findHostWindow(wv.context)
+                val decor = window?.decorView
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    window != null &&
+                    decor != null &&
+                    decor.width > 0 &&
+                    decor.height > 0 &&
+                    wv.isAttachedToWindow
+                ) {
+                    val location = IntArray(2)
+                    wv.getLocationInWindow(location)
+                    val left = location[0].coerceIn(0, decor.width)
+                    val top = location[1].coerceIn(0, decor.height)
+                    val right = (location[0] + viewW).coerceIn(left, decor.width)
+                    val bottom = (location[1] + viewH).coerceIn(top, decor.height)
+                    val srcRect = Rect(left, top, right, bottom)
+                    if (srcRect.width() < 16 || srcRect.height() < 16) {
+                        if (completed.compareAndSet(false, true)) {
+                            mainHandler.removeCallbacks(fallbackRunnable)
+                            onResult(text, elements, renderWebViewCanvasSnapshot(wv, targetW, targetH, scale))
+                        }
+                        return
+                    }
+                    val destBitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                    val copyStarted = runCatching {
+                        PixelCopy.request(
+                            window,
+                            srcRect,
+                            destBitmap,
+                            { result ->
+                                if (completed.compareAndSet(false, true)) {
+                                    mainHandler.removeCallbacks(fallbackRunnable)
+                                    if (result == PixelCopy.SUCCESS) {
+                                        onResult(text, elements, destBitmap)
+                                    } else {
+                                        runCatching { destBitmap.recycle() }
+                                        onResult(text, elements, renderWebViewCanvasSnapshot(wv, targetW, targetH, scale))
+                                    }
+                                } else {
+                                    runCatching { destBitmap.recycle() }
+                                }
+                            },
+                            mainHandler,
+                        )
+                    }.isSuccess
+                    if (!copyStarted) {
+                        runCatching { destBitmap.recycle() }
+                        if (completed.compareAndSet(false, true)) {
+                            mainHandler.removeCallbacks(fallbackRunnable)
+                            onResult(text, elements, renderWebViewCanvasSnapshot(wv, targetW, targetH, scale))
+                        }
+                    }
+                } else {
+                    if (completed.compareAndSet(false, true)) {
+                        mainHandler.removeCallbacks(fallbackRunnable)
+                        onResult(text, elements, renderWebViewCanvasSnapshot(wv, targetW, targetH, scale))
+                    }
+                }
+            }
+
+            runCatching {
+                wv.evaluateJavascript(
+                    "(function(){ try { return (document.body && document.body.innerText ? document.body.innerText : '').replace(/\\s+/g,' ').trim().slice(0, 3200); } catch(e) { return ''; } })();",
+                ) { rawText ->
+                    val decodedText = rawText
+                        ?.removeSurrounding("\"")
+                        ?.replace("\\n", " ")
+                        ?.replace("\\\"", "\"")
+                        ?.replace("\\\\", "\\")
+                        .orEmpty()
+                    runCatching {
+                        wv.evaluateJavascript(AutonomousAgentEngine.DOM_INTERACTABLES_SCAN_SCRIPT) { rawElements ->
+                            val elements = AutonomousAgentEngine.parseDomElementsJson(rawElements)
+                            finishSnapshot(decodedText, elements)
+                        }
+                    }.onFailure {
+                        finishSnapshot(decodedText, emptyList())
+                    }
+                }
+            }.onFailure {
+                finishSnapshot("", emptyList())
+            }
+        }
+    }
+
+    fun clickDomOrTouch(
+        tabId: String,
+        normX: Float,
+        normY: Float,
+        onResult: (Boolean) -> Unit,
+    ) {
+        val wv = pool[tabId]
+        if (wv == null) {
+            onResult(false)
+            return
+        }
+        mainHandler.post {
+            runCatching {
+                wv.evaluateJavascript(AutonomousAgentEngine.buildDomClickScript(normX, normY)) { raw ->
+                    val cleaned = raw?.removeSurrounding("\"")?.trim().orEmpty()
+                    if (cleaned == "CLICKED_DOM") {
+                        onResult(true)
+                    } else {
+                        dispatchWebViewClick(tabId, normX, normY, onResult)
+                    }
+                }
+            }.onFailure {
+                dispatchWebViewClick(tabId, normX, normY, onResult)
+            }
+        }
+    }
+
+    fun executeDomTypeText(
+        tabId: String,
+        normX: Float,
+        normY: Float,
+        text: String,
+        submitAfterType: Boolean,
+        onResult: (Boolean) -> Unit,
+    ) {
+        val wv = pool[tabId]
+        if (wv == null) {
+            onResult(false)
+            return
+        }
+        mainHandler.post {
+            runCatching {
+                val script = AutonomousAgentEngine.buildDomTypeScript(normX, normY, text, submitAfterType)
+                wv.evaluateJavascript(script) { raw ->
+                    val res = raw?.removeSurrounding("\"")?.trim().orEmpty()
+                    onResult(res == "TYPED_OK")
+                }
+            }.onFailure {
+                onResult(false)
+            }
+        }
+    }
+
+    fun executeDomScroll(
+        tabId: String,
+        direction: String,
+        onResult: (Boolean) -> Unit,
+    ) {
+        val wv = pool[tabId]
+        if (wv == null) {
+            onResult(false)
+            return
+        }
+        mainHandler.post {
+            runCatching {
+                wv.evaluateJavascript(AutonomousAgentEngine.buildDomScrollScript(direction)) {
+                    onResult(true)
+                }
+            }.onFailure {
+                onResult(false)
+            }
+        }
+    }
+
     private fun renderWebViewCanvasSnapshot(
         wv: WebView,
         targetW: Int,
@@ -612,6 +856,8 @@ class WebViewPool(
         }
         pool.values.forEach { wv ->
             runCatching {
+                (wv as? BackgroundCapableWebView)?.dismissActiveActionMode()
+                wv.clearFocus()
                 (wv.parent as? ViewGroup)?.removeView(wv)
                 wv.stopLoading()
                 wv.destroy()
@@ -635,6 +881,8 @@ class WebViewPool(
         }
         pool.values.forEach { wv ->
             runCatching {
+                (wv as? BackgroundCapableWebView)?.dismissActiveActionMode()
+                wv.clearFocus()
                 (wv.parent as? ViewGroup)?.removeView(wv)
                 wv.stopLoading()
                 wv.clearCache(true)
@@ -1239,6 +1487,8 @@ class WebViewPool(
                 injectedScriptKeysForTab.remove(tabId)
                 if (view != null) {
                     runCatching {
+                        (view as? BackgroundCapableWebView)?.dismissActiveActionMode()
+                        view.clearFocus()
                         (view.parent as? ViewGroup)?.removeView(view)
                         view.destroy()
                     }

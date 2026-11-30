@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Visibility
@@ -78,6 +79,7 @@ import com.example.R
 import com.example.browser.TradeDecision
 import com.example.browser.TradeOutcome
 import com.example.security.UserGeminiKeyStore
+import com.example.ui.AutoAgentUiState
 import com.example.ui.TradePilotUiState
 import com.example.ui.theme.LocalShieldColors
 import kotlin.math.roundToInt
@@ -86,7 +88,9 @@ import kotlinx.coroutines.delay
 @Composable
 fun WebOverlayAiControls(
     tradePilot: TradePilotUiState,
+    autoAgent: AutoAgentUiState = AutoAgentUiState(),
     accentColor: Color,
+    onToggleAutoAgent: () -> Unit = {},
     onToggleTradePilot: () -> Unit,
     onOpenGeminiChat: () -> Unit,
     modifier: Modifier = Modifier,
@@ -97,10 +101,10 @@ fun WebOverlayAiControls(
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
         border = BorderStroke(
             width = 1.dp,
-            color = if (tradePilot.isAutoPilotRunning) {
-                shieldColors.secureGreen.copy(alpha = 0.85f)
-            } else {
-                accentColor.copy(alpha = 0.55f)
+            color = when {
+                autoAgent.isRunning || tradePilot.isAutoPilotRunning ->
+                    shieldColors.secureGreen.copy(alpha = 0.85f)
+                else -> accentColor.copy(alpha = 0.55f)
             },
         ),
         shadowElevation = 6.dp,
@@ -113,12 +117,45 @@ fun WebOverlayAiControls(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .height(44.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onToggleAutoAgent)
+                    .padding(horizontal = 9.dp)
+                    .testTag("auto_agent_toggle_pill"),
+            ) {
+                if (autoAgent.isRunning) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(shieldColors.secureGreen),
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.SmartToy,
+                        contentDescription = stringResource(R.string.cd_open_auto_ai),
+                        tint = accentColor,
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
+                Text(
+                    text = if (autoAgent.isRunning) "AI Busy…" else "Auto AI",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = if (autoAgent.isRunning) shieldColors.secureGreen else MaterialTheme.colorScheme.onSurface,
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                 modifier = Modifier
                     .height(44.dp)
                     .clip(CircleShape)
                     .clickable(onClick = onToggleTradePilot)
-                    .padding(horizontal = 10.dp)
+                    .padding(horizontal = 9.dp)
                     .testTag("trade_pilot_toggle_pill"),
             ) {
                 if (tradePilot.isAutoPilotRunning) {
@@ -133,7 +170,7 @@ fun WebOverlayAiControls(
                         imageVector = Icons.Rounded.AutoGraph,
                         contentDescription = stringResource(R.string.cd_open_trade_pilot),
                         tint = accentColor,
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(17.dp),
                     )
                 }
                 Text(
@@ -179,6 +216,8 @@ fun TradePilotHudCard(
     onResetTradeLearning: () -> Unit,
     onExportCsv: () -> Unit,
     onOpenAiSetup: () -> Unit,
+    onToggleLocalVisionMode: (Boolean) -> Unit = {},
+    onSwitchToOnDeviceAndRetry: () -> Unit = {},
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -258,8 +297,30 @@ fun TradePilotHudCard(
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
+                    val isLocalMode = tradePilot.useLocalVisionOnly
+                    val modeBadgeColor = if (isLocalMode) shieldColors.secureGreen else accentColor
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = modeBadgeColor.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, modeBadgeColor.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onToggleLocalVisionMode(!isLocalMode) }
+                            .testTag("trade_pilot_engine_mode_toggle"),
+                    ) {
+                        Text(
+                            text = stringResource(
+                                if (isLocalMode) R.string.trade_pilot_mode_local else R.string.trade_pilot_mode_cloud,
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = modeBadgeColor,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                        )
+                    }
+
                     IconButton(
                         onClick = onOpenAiSetup,
                         modifier = Modifier
@@ -272,7 +333,7 @@ fun TradePilotHudCard(
                             tint = if (hasPersonalKey) {
                                 shieldColors.secureGreen
                             } else if (tradePilot.needsAiKeySetup) {
-                                MaterialTheme.colorScheme.error
+                                shieldColors.warningAmber
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant
                             },
@@ -459,28 +520,46 @@ fun TradePilotHudCard(
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Surface(
-                                shape = RoundedCornerShape(5.dp),
-                                color = decisionColor,
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.weight(1f),
                             ) {
+                                Surface(
+                                    shape = RoundedCornerShape(5.dp),
+                                    color = decisionColor,
+                                ) {
+                                    Text(
+                                        text = decision.decision.name,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = Color.Black,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                    )
+                                }
                                 Text(
-                                    text = decision.decision.name,
+                                    text = "${decision.confidence}% • ${decision.marketBias}",
                                     style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    color = Color.Black,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            Text(
-                                text = "${decision.confidence}% • ${decision.marketBias}",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            if (!tradePilot.lastAnalysisSource.isNullOrBlank()) {
+                                Text(
+                                    text = tradePilot.lastAnalysisSource,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (tradePilot.lastAnalysisSource == "On-Device") {
+                                        shieldColors.secureGreen
+                                    } else {
+                                        accentColor
+                                    },
+                                )
+                            }
                         }
                         Text(
                             text = decision.reasoning,
@@ -493,39 +572,97 @@ fun TradePilotHudCard(
                 }
             }
 
+            if (tradePilot.autoSwitchedToLocalDueToBilling && tradePilot.lastError.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = shieldColors.secureGreen.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, shieldColors.secureGreen.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "Zero-billing On-Device Vision active (Cloud billing bypassed)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = shieldColors.secureGreen,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = onOpenAiSetup,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            modifier = Modifier.height(26.dp),
+                        ) {
+                            Text(
+                                text = "AI Key",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = shieldColors.secureGreen,
+                            )
+                        }
+                    }
+                }
+            }
+
             if (!tradePilot.lastError.isNullOrBlank()) {
                 Surface(
                     shape = RoundedCornerShape(8.dp),
                     color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
                             text = tradePilot.lastError,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onErrorContainer,
-                            maxLines = 2,
+                            maxLines = 4,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
                         )
                         if (tradePilot.needsAiKeySetup) {
-                            TextButton(
-                                onClick = onOpenAiSetup,
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                modifier = Modifier.testTag("trade_pilot_fix_key_button"),
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(
-                                    text = "AI Key",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                )
+                                TextButton(
+                                    onClick = onSwitchToOnDeviceAndRetry,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier
+                                        .height(30.dp)
+                                        .testTag("trade_pilot_use_local_button"),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.trade_pilot_use_local_cta),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                    )
+                                }
+                                TextButton(
+                                    onClick = onOpenAiSetup,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier
+                                        .height(30.dp)
+                                        .testTag("trade_pilot_fix_key_button"),
+                                ) {
+                                    Text(
+                                        text = "AI Key",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                    )
+                                }
                             }
                         }
                     }

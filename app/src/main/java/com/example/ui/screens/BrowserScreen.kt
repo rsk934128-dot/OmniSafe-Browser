@@ -61,7 +61,9 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.Timer
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material.icons.rounded.VpnLock
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -115,6 +117,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.browser.GuardAlertLevel
+import com.example.browser.BackgroundCapableWebView
 import com.example.browser.LiveMonitorForegroundService
 import com.example.browser.TorProxyController
 import com.example.browser.TrackerAndUrlEngine
@@ -126,12 +129,15 @@ import com.example.data.VpnTunnelStatus
 import com.example.ui.BrowserUiState
 import com.example.ui.BrowserViewModel
 import com.example.ui.components.AiConnectionSetupDialog
+import com.example.ui.components.AutonomousAgentHudCard
 import com.example.ui.components.BrowserWebView
 import com.example.ui.components.CircuitDiagnosticSheet
+import com.example.ui.components.DeveloperAboutDialog
 import com.example.ui.components.DisclaimerDialog
 import com.example.ui.components.DownloadSandboxDialog
 import com.example.ui.components.InstallHomeAppDialog
 import com.example.ui.components.LinkActionSheet
+import com.example.ui.components.ProvideSafeTextToolbar
 import com.example.ui.components.QrScannerModal
 import com.example.ui.components.QuickShieldSheet
 import com.example.ui.components.ShredConfirmDialog
@@ -200,6 +206,7 @@ fun BrowserScreen(
     var showCustomLinkInstallDialog by remember { mutableStateOf(false) }
     var showQrScanner by remember { mutableStateOf(false) }
     var showAiSetupDialog by remember { mutableStateOf(false) }
+    var showAboutDeveloperDialog by remember { mutableStateOf(false) }
 
     val activeTab = uiState.activeTab
     val isTorMode = uiState.securityConfig.browserMode == BrowserMode.TOR_ONION
@@ -687,6 +694,24 @@ fun BrowserScreen(
                                     onClick = { viewModel.setAiAssistantEnabled(!aiEnabled) },
                                 )
                                 DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.auto_ai_menu_item)) },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Rounded.SmartToy,
+                                            contentDescription = null,
+                                            tint = accentColor,
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("menu_auto_ai_agent"),
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        if (!aiEnabled) {
+                                            viewModel.setAiAssistantEnabled(true)
+                                        }
+                                        viewModel.toggleAutoAgentPanel()
+                                    },
+                                )
+                                DropdownMenuItem(
                                     text = { Text(stringResource(R.string.gemini_ai_menu_item)) },
                                     leadingIcon = {
                                         Icon(
@@ -847,6 +872,22 @@ fun BrowserScreen(
                                         viewModel.openDisclaimer()
                                     },
                                 )
+                                HorizontalDivider()
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.dev_menu_about)) },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Rounded.VerifiedUser,
+                                            contentDescription = null,
+                                            tint = accentColor,
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("menu_about_developer"),
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        showAboutDeveloperDialog = true
+                                    },
+                                )
                             }
                         }
                     }
@@ -880,35 +921,67 @@ fun BrowserScreen(
                 .padding(innerPadding),
         ) {
             if (activeTab.isStartPage) {
-                StartPageContent(
-                    tab = activeTab,
-                    config = uiState.securityConfig,
-                    torProxyState = uiState.torProxyState,
-                    totalTrackersBlocked = uiState.totalTrackersBlocked,
-                    totalScriptsBlocked = uiState.totalScriptsBlocked,
-                    pinnedApps = pinnedApps,
-                    onNavigateUrl = { url -> viewModel.openUrlOrSearch(url) },
-                    onInstallHomeApp = { rawTitle, rawUrl ->
-                        viewModel.installLinkToHomeAndMenu(
-                            context = context,
-                            rawTitle = rawTitle,
-                            rawUrl = rawUrl,
-                        )
-                    },
-                    onRemovePinnedApp = viewModel::removePinnedApp,
-                    onToggleNoScript = viewModel::setNoScript,
-                    onToggleHttpsEverywhere = viewModel::setHttpsEverywhere,
-                    onToggleWebRtc = viewModel::setWebRtcLeakProtection,
-                    onToggleFingerprint = viewModel::setFingerprintRandomization,
-                    onToggleAdBlocker = viewModel::setTrackerBlocker,
-                    onTogglePopupBlocker = viewModel::setPopupBlocker,
-                    onTestTorSocket = viewModel::testTorProxyConnection,
-                    onOpenSecuritySettings = onOpenSecuritySettings,
-                    vpnStatus = vpnTunnelStatus,
-                    onConnectVpnAfterConsent = viewModel::startVpnTunnelAfterConsent,
-                    onDisconnectVpn = viewModel::stopVpnTunnel,
-                    onOpenVpnHub = onOpenVpnConnect,
-                )
+                Column(modifier = Modifier.fillMaxSize()) {
+                    AnimatedVisibility(
+                        visible = uiState.securityConfig.aiAssistantEnabled &&
+                            uiState.autoAgent.isPanelExpanded &&
+                            !uiState.isOmniboxFocused,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            AutonomousAgentHudCard(
+                                autoAgent = uiState.autoAgent,
+                                accentColor = accentColor,
+                                onRunTask = viewModel::startAutonomousTask,
+                                onStopTask = viewModel::stopAutonomousTask,
+                                onClearHistory = viewModel::clearAutoAgentHistory,
+                                onOpenAiSetup = { showAiSetupDialog = true },
+                                onDismiss = viewModel::closeAutoAgentPanel,
+                            )
+                        }
+                    }
+
+                    StartPageContent(
+                        tab = activeTab,
+                        config = uiState.securityConfig,
+                        torProxyState = uiState.torProxyState,
+                        totalTrackersBlocked = uiState.totalTrackersBlocked,
+                        totalScriptsBlocked = uiState.totalScriptsBlocked,
+                        pinnedApps = pinnedApps,
+                        onNavigateUrl = { url -> viewModel.openUrlOrSearch(url) },
+                        onInstallHomeApp = { rawTitle, rawUrl ->
+                            viewModel.installLinkToHomeAndMenu(
+                                context = context,
+                                rawTitle = rawTitle,
+                                rawUrl = rawUrl,
+                            )
+                        },
+                        onRemovePinnedApp = viewModel::removePinnedApp,
+                        onToggleNoScript = viewModel::setNoScript,
+                        onToggleHttpsEverywhere = viewModel::setHttpsEverywhere,
+                        onToggleWebRtc = viewModel::setWebRtcLeakProtection,
+                        onToggleFingerprint = viewModel::setFingerprintRandomization,
+                        onToggleAdBlocker = viewModel::setTrackerBlocker,
+                        onTogglePopupBlocker = viewModel::setPopupBlocker,
+                        onTestTorSocket = viewModel::testTorProxyConnection,
+                        onOpenSecuritySettings = onOpenSecuritySettings,
+                        vpnStatus = vpnTunnelStatus,
+                        onConnectVpnAfterConsent = viewModel::startVpnTunnelAfterConsent,
+                        onDisconnectVpn = viewModel::stopVpnTunnel,
+                        onOpenVpnHub = onOpenVpnConnect,
+                        autoAgent = uiState.autoAgent,
+                        onRunAutonomousTask = viewModel::startAutonomousTask,
+                        onStopAutonomousTask = viewModel::stopAutonomousTask,
+                        onOpenAutoAgentPanel = viewModel::openAutoAgentPanel,
+                        onOpenGeminiAssistant = onOpenGeminiAssistant,
+                        onOpenAiSetup = { showAiSetupDialog = true },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
             } else {
                 val cfg = uiState.securityConfig
                 Column(modifier = Modifier.fillMaxSize()) {
@@ -1063,6 +1136,32 @@ fun BrowserScreen(
                         }
                     }
 
+                    // Expandable Autonomous AI Agent HUD docked cleanly ABOVE WebView
+                    AnimatedVisibility(
+                        visible = uiState.securityConfig.aiAssistantEnabled &&
+                            uiState.autoAgent.isPanelExpanded &&
+                            !uiState.tradePilot.isPanelExpanded &&
+                            fullscreenCustomView == null &&
+                            !uiState.isOmniboxFocused,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            AutonomousAgentHudCard(
+                                autoAgent = uiState.autoAgent,
+                                accentColor = accentColor,
+                                onRunTask = viewModel::startAutonomousTask,
+                                onStopTask = viewModel::stopAutonomousTask,
+                                onClearHistory = viewModel::clearAutoAgentHistory,
+                                onOpenAiSetup = { showAiSetupDialog = true },
+                                onDismiss = viewModel::closeAutoAgentPanel,
+                            )
+                        }
+                    }
+
                     // Expandable AI Screen Trade Pilot HUD docked cleanly ABOVE WebView so chart & PixelCopy stay 100% unobstructed
                     AnimatedVisibility(
                         visible = uiState.securityConfig.aiAssistantEnabled &&
@@ -1089,6 +1188,8 @@ fun BrowserScreen(
                                 onResetTradeLearning = viewModel::resetTradeLearning,
                                 onExportCsv = viewModel::exportTradeHistoryCsv,
                                 onOpenAiSetup = { showAiSetupDialog = true },
+                                onToggleLocalVisionMode = viewModel::setTradeLocalVisionMode,
+                                onSwitchToOnDeviceAndRetry = viewModel::switchTradeToOnDeviceAndRetry,
                                 onDismiss = viewModel::closeTradePilotPanel,
                             )
                         }
@@ -1126,12 +1227,19 @@ fun BrowserScreen(
                         )
 
                         // Visual click target indicator on WebView (hidden during clean capture)
-                        if (!uiState.tradePilot.isCapturingScreen) {
+                        if (!uiState.tradePilot.isCapturingScreen && !uiState.autoAgent.isCapturingScreen) {
                             TradeTapIndicatorOverlay(
                                 normX = uiState.tradePilot.lastTapNormX,
                                 normY = uiState.tradePilot.lastTapNormY,
                                 actionLabel = uiState.tradePilot.lastClickedAction,
                                 onClearIndicator = viewModel::clearLastTapIndicator,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                            TradeTapIndicatorOverlay(
+                                normX = uiState.autoAgent.lastTapNormX,
+                                normY = uiState.autoAgent.lastTapNormY,
+                                actionLabel = uiState.autoAgent.lastTapLabel,
+                                onClearIndicator = viewModel::clearAutoAgentTapIndicator,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }
@@ -1141,11 +1249,15 @@ fun BrowserScreen(
                             fullscreenCustomView == null &&
                             !uiState.isOmniboxFocused &&
                             !uiState.tradePilot.isPanelExpanded &&
-                            !uiState.tradePilot.isCapturingScreen
+                            !uiState.tradePilot.isCapturingScreen &&
+                            !uiState.autoAgent.isPanelExpanded &&
+                            !uiState.autoAgent.isCapturingScreen
                         ) {
                             WebOverlayAiControls(
                                 tradePilot = uiState.tradePilot,
+                                autoAgent = uiState.autoAgent,
                                 accentColor = accentColor,
+                                onToggleAutoAgent = viewModel::toggleAutoAgentPanel,
                                 onToggleTradePilot = viewModel::toggleTradePilotPanel,
                                 onOpenGeminiChat = onOpenGeminiAssistant,
                                 modifier = Modifier
@@ -1345,68 +1457,75 @@ fun BrowserScreen(
                 decorFitsSystemWindows = false,
             ),
         ) {
-            BackHandler(onBack = viewModel::dismissPopupWebView)
-            Surface(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .statusBarsPadding()
-                    .navigationBarsPadding()
-                    .padding(10.dp)
-                    .testTag("auth_popup_dialog"),
-                shape = MaterialTheme.shapes.large,
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)),
-            ) {
-                Column(modifier = Modifier.fillMaxSize()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
+            ProvideSafeTextToolbar {
+                BackHandler(onBack = viewModel::dismissPopupWebView)
+                Surface(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .padding(10.dp)
+                        .testTag("auth_popup_dialog"),
+                    shape = MaterialTheme.shapes.large,
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)),
+                ) {
+                    Column(modifier = Modifier.fillMaxSize()) {
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Lock,
-                                contentDescription = null,
-                                tint = accentColor,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Text(
-                                text = activePopup.url?.takeIf { it.isNotBlank() } ?: "Account Sign-In",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        IconButton(
-                            onClick = viewModel::dismissPopupWebView,
                             modifier = Modifier
-                                .size(48.dp)
-                                .testTag("close_auth_popup_button"),
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Close sign-in window",
-                                tint = MaterialTheme.colorScheme.onSurface,
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Lock,
+                                    contentDescription = null,
+                                    tint = accentColor,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = activePopup.url?.takeIf { it.isNotBlank() } ?: "Account Sign-In",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            IconButton(
+                                onClick = viewModel::dismissPopupWebView,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("close_auth_popup_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Close sign-in window",
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                )
+                            }
                         }
+                        HorizontalDivider()
+                        AndroidView(
+                            factory = {
+                                (activePopup as? BackgroundCapableWebView)?.dismissActiveActionMode()
+                                (activePopup.parent as? ViewGroup)?.removeView(activePopup)
+                                activePopup
+                            },
+                            onRelease = { view ->
+                                (view as? BackgroundCapableWebView)?.dismissActiveActionMode()
+                                view.clearFocus()
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                        )
                     }
-                    HorizontalDivider()
-                    AndroidView(
-                        factory = {
-                            (activePopup.parent as? ViewGroup)?.removeView(activePopup)
-                            activePopup
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth(),
-                    )
                 }
             }
         }
@@ -1531,9 +1650,15 @@ fun BrowserScreen(
     if (showAiSetupDialog) {
         AiConnectionSetupDialog(
             onDismiss = { showAiSetupDialog = false },
-            onSavedOrUpdated = {
-                viewModel.showStatusBanner("AI connection configuration updated.")
-            },
+            onSavedOrUpdated = viewModel::onAiConnectionUpdated,
+            onKeySavedSuccess = { showAiSetupDialog = false },
+        )
+    }
+
+    if (showAboutDeveloperDialog) {
+        DeveloperAboutDialog(
+            accentColor = accentColor,
+            onDismiss = { showAboutDeveloperDialog = false },
         )
     }
 }

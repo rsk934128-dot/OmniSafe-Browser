@@ -84,6 +84,7 @@ import com.example.data.SecurityConfig
 import com.example.data.TorProxyState
 import com.example.data.VpnServerProfile
 import com.example.data.VpnTunnelStatus
+import com.example.ui.AutoAgentUiState
 import com.example.ui.theme.LocalShieldColors
 
 private data class QuickBookmarkLink(
@@ -149,6 +150,12 @@ fun StartPageContent(
     onConnectVpnAfterConsent: (VpnServerProfile) -> Unit = {},
     onDisconnectVpn: () -> Unit = {},
     onOpenVpnHub: () -> Unit = {},
+    autoAgent: AutoAgentUiState = AutoAgentUiState(),
+    onRunAutonomousTask: (String) -> Unit = {},
+    onStopAutonomousTask: () -> Unit = {},
+    onOpenAutoAgentPanel: () -> Unit = {},
+    onOpenGeminiAssistant: () -> Unit = {},
+    onOpenAiSetup: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -267,12 +274,30 @@ fun StartPageContent(
                         }
 
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = "OnionShield",
-                                style = MaterialTheme.typography.titleLarge,
-                                color = MaterialTheme.colorScheme.onBackground,
-                                fontWeight = FontWeight.Bold,
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "OnionShield",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Surface(
+                                    shape = CircleShape,
+                                    color = accentColor.copy(alpha = 0.16f),
+                                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.4f)),
+                                ) {
+                                    Text(
+                                        text = "By ${DeveloperProfile.NAME}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = accentColor,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
                             Text(
                                 text = if (isTor) {
                                     "Traffic routed via ${config.torEndpoint}"
@@ -287,6 +312,21 @@ fun StartPageContent(
                         }
                     }
                 }
+            }
+        }
+
+        // Autonomous Core AI Launcher Card
+        if (config.aiAssistantEnabled) {
+            item {
+                StartPageAutonomousAiCard(
+                    autoAgent = autoAgent,
+                    accentColor = accentColor,
+                    onRunTask = onRunAutonomousTask,
+                    onStopTask = onStopAutonomousTask,
+                    onOpenAgentPanel = onOpenAutoAgentPanel,
+                    onOpenFullAiChat = onOpenGeminiAssistant,
+                    onOpenAiSetup = onOpenAiSetup,
+                )
             }
         }
 
@@ -825,6 +865,14 @@ fun StartPageContent(
                     )
                 }
             }
+        }
+
+        // Creator & Developer Identity Card
+        item {
+            DeveloperIdentityCard(
+                accentColor = accentColor,
+                modifier = Modifier.widthIn(max = 640.dp),
+            )
         }
     }
 
