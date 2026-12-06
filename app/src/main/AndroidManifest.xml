@@ -19,9 +19,16 @@
 
     <queries>
         <package android:name="org.torproject.android" />
+        <package android:name="org.torproject.torbrowser" />
+        <package android:name="pan.alexander.tordnscrypt.gp" />
+        <package android:name="pan.alexander.tordnscrypt.stable" />
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="market" />
         </intent>
     </queries>
 

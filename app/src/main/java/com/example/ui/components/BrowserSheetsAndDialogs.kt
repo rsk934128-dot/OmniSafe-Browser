@@ -22,7 +22,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
@@ -32,6 +34,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CodeOff
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Gavel
@@ -263,7 +266,10 @@ fun QuickShieldSheet(
     onToggleThirdPartyCookies: (Boolean) -> Unit,
     onToggleBackgroundLiveService: (Boolean) -> Unit = {},
     onToggleBackgroundMedia: (Boolean) -> Unit = {},
+    onToggleDesktopMode: (Boolean) -> Unit = {},
+    onSelectBrowserMode: (BrowserMode) -> Unit = {},
     onRotateSeed: () -> Unit,
+    onOpenTorVpnOnboarding: () -> Unit = {},
     onOpenCircuitDiagnostics: () -> Unit = {},
     onOpenFullSettings: () -> Unit,
     onDismiss: () -> Unit,
@@ -283,6 +289,7 @@ fun QuickShieldSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -322,6 +329,34 @@ fun QuickShieldSheet(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
 
+            ShieldSwitchRow(
+                title = "Tor .onion Mode",
+                subtitle = if (config.browserMode == BrowserMode.TOR_ONION) {
+                    "Routing via Tor proxy (${config.torEndpoint})"
+                } else {
+                    "Surface Mode active — tap to enable Tor .onion routing"
+                },
+                icon = Icons.Rounded.Security,
+                checked = config.browserMode == BrowserMode.TOR_ONION,
+                accent = shieldColors.torAccent,
+                modifier = Modifier.testTag("sheet_tor_mode_switch"),
+                onCheckedChange = { enableTor ->
+                    onSelectBrowserMode(if (enableTor) BrowserMode.TOR_ONION else BrowserMode.SURFACE)
+                },
+            )
+            ShieldSwitchRow(
+                title = "Desktop Mode",
+                subtitle = if (tab.isDesktopMode) {
+                    "Active (${tab.userAgentLabel}) — 1280px desktop layout"
+                } else {
+                    "Request full desktop layout & desktop User-Agent"
+                },
+                icon = Icons.Rounded.DesktopWindows,
+                checked = tab.isDesktopMode,
+                accent = shieldColors.secureGreen,
+                modifier = Modifier.testTag("sheet_desktop_mode_switch"),
+                onCheckedChange = onToggleDesktopMode,
+            )
             ShieldSwitchRow(
                 title = "No-Script Mode",
                 subtitle = "Disable JavaScript execution to neutralize exploit payloads",
@@ -447,6 +482,17 @@ fun QuickShieldSheet(
                 Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
                 Text("Rotate Fingerprint Seed (${tab.userAgentLabel})")
+            }
+
+            OutlinedButton(
+                onClick = onOpenTorVpnOnboarding,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("sheet_auto_tor_vpn_button"),
+            ) {
+                Icon(Icons.Rounded.Security, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Auto-Setup Tor & VPN")
             }
 
             Button(

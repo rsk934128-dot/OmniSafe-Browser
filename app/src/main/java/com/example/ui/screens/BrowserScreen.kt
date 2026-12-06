@@ -12,6 +12,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -46,8 +47,10 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.CodeOff
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.EnhancedEncryption
+import androidx.compose.material.icons.rounded.FlightTakeoff
 import androidx.compose.material.icons.rounded.Gavel
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
@@ -55,6 +58,7 @@ import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayCircle
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
@@ -65,7 +69,6 @@ import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.VpnKey
-import androidx.compose.material.icons.rounded.VpnLock
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -85,6 +88,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -126,10 +130,13 @@ import com.example.data.BrowserMode
 import com.example.data.BrowserTab
 import com.example.data.TorProxyState
 import com.example.data.VpnTunnelStatus
+import com.example.gaming.LocalAviatorServer
 import com.example.ui.BrowserUiState
 import com.example.ui.BrowserViewModel
 import com.example.ui.components.AiConnectionSetupDialog
 import com.example.ui.components.AutonomousAgentHudCard
+import com.example.ui.components.AviatorSpotPinOverlay
+import com.example.ui.components.AviatorWebAssistHudCard
 import com.example.ui.components.BrowserWebView
 import com.example.ui.components.CircuitDiagnosticSheet
 import com.example.ui.components.DeveloperAboutDialog
@@ -143,6 +150,7 @@ import com.example.ui.components.QuickShieldSheet
 import com.example.ui.components.ShredConfirmDialog
 import com.example.ui.components.StartPageContent
 import com.example.ui.components.TabSwitcherSheet
+import com.example.ui.components.TorVpnOnboardingSheet
 import com.example.ui.components.TradePilotHudCard
 import com.example.ui.components.TradeTapIndicatorOverlay
 import com.example.ui.components.WebOverlayAiControls
@@ -164,6 +172,7 @@ fun BrowserScreen(
     onOpenAdminSettings: () -> Unit = {},
     onOpenVpnConnect: () -> Unit = {},
     onOpenGeminiAssistant: () -> Unit = {},
+    onOpenLocalGamingServer: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -176,6 +185,7 @@ fun BrowserScreen(
     val isForegroundServiceRunning by viewModel.isForegroundServiceRunning.collectAsStateWithLifecycle()
     val isMediaPlaybackActive by viewModel.isMediaPlaybackActive.collectAsStateWithLifecycle()
     val vpnTunnelStatus by viewModel.vpnTunnelStatus.collectAsStateWithLifecycle()
+    val aviatorServerState by viewModel.aviatorServerState.collectAsStateWithLifecycle()
     var mediaNotifPromptDismissed by remember { mutableStateOf(false) }
     var hasNotifPerm by remember {
         mutableStateOf(
@@ -242,121 +252,13 @@ fun BrowserScreen(
                     .background(MaterialTheme.colorScheme.surface)
                     .statusBarsPadding(),
             ) {
-                // Dual Mode Switcher + Proxy Pill
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 10.dp, end = 4.dp, top = 0.dp, bottom = 0.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    DualModeSwitcher(
-                        currentMode = uiState.securityConfig.browserMode,
-                        onSelectMode = { viewModel.switchBrowserMode(it) },
-                    )
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        if (isForegroundServiceRunning) {
-                            Surface(
-                                shape = CircleShape,
-                                color = shieldColors.secureGreen.copy(alpha = 0.16f),
-                                border = BorderStroke(1.dp, shieldColors.secureGreen.copy(alpha = 0.6f)),
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .clickable { onOpenSessionGuard() }
-                                    .testTag("live_service_indicator_chip"),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(6.dp)
-                                            .clip(CircleShape)
-                                            .background(shieldColors.secureGreen),
-                                    )
-                                    Text(
-                                        text = if (isTorMode) "LIVE TOR" else "LIVE",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = shieldColors.secureGreen,
-                                        fontWeight = FontWeight.Bold,
-                                    )
-                                }
-                            }
-                        }
-
-                        val isVpnConnected = vpnTunnelStatus is VpnTunnelStatus.Connected
-                        val vpnChipColor = if (isVpnConnected) shieldColors.secureGreen else shieldColors.surfaceAccent
-                        Surface(
-                            shape = CircleShape,
-                            color = vpnChipColor.copy(alpha = if (isVpnConnected) 0.18f else 0.11f),
-                            border = BorderStroke(1.dp, vpnChipColor.copy(alpha = 0.55f)),
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .clickable(onClick = onOpenVpnConnect)
-                                .testTag("top_vpn_chip"),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Icon(
-                                    imageVector = if (isVpnConnected) Icons.Rounded.VpnLock else Icons.Rounded.VpnKey,
-                                    contentDescription = "Internet VPN",
-                                    tint = vpnChipColor,
-                                    modifier = Modifier.size(13.dp),
-                                )
-                                Text(
-                                    text = if (isVpnConnected) "VPN ON" else "VPN",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = vpnChipColor,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                            }
-                        }
-
-                        ProxyStatusChip(
-                            mode = uiState.securityConfig.browserMode,
-                            proxyState = uiState.torProxyState,
-                            noScriptEnabled = effectiveNoScript,
-                            onClick = { showQuickShields = true },
-                        )
-
-                        IconButton(
-                            onClick = { showCircuitDiagnostics = true },
-                            modifier = Modifier
-                                .size(48.dp)
-                                .testTag("top_circuit_shield_button"),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Shield,
-                                contentDescription = "Tor Circuit & Bridge Diagnostics",
-                                tint = when {
-                                    uiState.circuitDiagnostic.isTorExitVerified == true ||
-                                        uiState.torProxyState is TorProxyState.Connected -> shieldColors.secureGreen
-                                    isTorMode && uiState.torProxyState is TorProxyState.Unreachable -> shieldColors.warningAmber
-                                    isTorMode -> shieldColors.torAccent
-                                    else -> shieldColors.surfaceAccent
-                                },
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                    }
-                }
-
                 // Omnibox Row
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 10.dp, end = 4.dp, bottom = 4.dp),
+                        .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     Surface(
                         modifier = Modifier.weight(1f),
@@ -449,13 +351,59 @@ fun BrowserScreen(
                         }
                     }
 
+                    Spacer(modifier = Modifier.width(2.dp))
+
+                    val isDesktop = activeTab.isDesktopMode
+                    IconButton(
+                        onClick = { viewModel.toggleDesktopModeForActiveTab() },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("desktop_mode_button"),
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (isDesktop) {
+                                        shieldColors.secureGreen.copy(alpha = 0.2f)
+                                    } else {
+                                        Color.Transparent
+                                    },
+                                )
+                                .then(
+                                    if (isDesktop) {
+                                        Modifier.border(
+                                            width = 1.dp,
+                                            color = shieldColors.secureGreen.copy(alpha = 0.75f),
+                                            shape = RoundedCornerShape(10.dp),
+                                        )
+                                    } else {
+                                        Modifier
+                                    },
+                                ),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DesktopWindows,
+                                contentDescription = stringResource(R.string.cd_toggle_desktop_mode),
+                                tint = if (isDesktop) {
+                                    shieldColors.secureGreen
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+
                     IconButton(
                         onClick = {
                             focusManager.clearFocus()
                             showQrScanner = true
                         },
                         modifier = Modifier
-                            .size(48.dp)
+                            .size(44.dp)
                             .testTag("omnibox_qr_scan_button"),
                     ) {
                         Icon(
@@ -475,7 +423,7 @@ fun BrowserScreen(
                                 )
                             },
                             modifier = Modifier
-                                .size(42.dp)
+                                .size(40.dp)
                                 .testTag("omnibox_install_home_button"),
                         ) {
                             Icon(
@@ -487,7 +435,7 @@ fun BrowserScreen(
                         IconButton(
                             onClick = { viewModel.reloadOrStop() },
                             modifier = Modifier
-                                .size(42.dp)
+                                .size(40.dp)
                                 .testTag("reload_stop_button"),
                         ) {
                             Icon(
@@ -625,6 +573,113 @@ fun BrowserScreen(
                                 expanded = showOverflowMenu,
                                 onDismissRequest = { showOverflowMenu = false },
                             ) {
+                                val desktopActive = activeTab.isDesktopMode
+                                val desktopTint = if (desktopActive) shieldColors.secureGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                                val desktopCd = stringResource(R.string.cd_toggle_desktop_mode)
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (desktopActive) {
+                                                stringResource(R.string.desktop_mode_on)
+                                            } else {
+                                                stringResource(R.string.desktop_mode_label)
+                                            },
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (desktopActive) shieldColors.secureGreen else MaterialTheme.colorScheme.onSurface,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.DesktopWindows,
+                                            contentDescription = null,
+                                            tint = desktopTint,
+                                        )
+                                    },
+                                    trailingIcon = {
+                                        Switch(
+                                            checked = desktopActive,
+                                            onCheckedChange = null,
+                                            colors = SwitchDefaults.colors(
+                                                checkedThumbColor = Color.Black,
+                                                checkedTrackColor = shieldColors.secureGreen,
+                                            ),
+                                            modifier = Modifier.semantics { contentDescription = desktopCd },
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("menu_desktop_mode_switch"),
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        viewModel.toggleDesktopModeForActiveTab()
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (isTorMode) "Tor .onion Mode (ON)" else "Tor .onion Mode",
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (isTorMode) shieldColors.torAccent else MaterialTheme.colorScheme.onSurface,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Security,
+                                            contentDescription = null,
+                                            tint = if (isTorMode) shieldColors.torAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    },
+                                    trailingIcon = {
+                                        Switch(
+                                            checked = isTorMode,
+                                            onCheckedChange = null,
+                                            colors = SwitchDefaults.colors(
+                                                checkedThumbColor = Color.Black,
+                                                checkedTrackColor = shieldColors.torAccent,
+                                            ),
+                                            modifier = Modifier.semantics { contentDescription = "Toggle Tor Onion mode" },
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("menu_tor_mode_switch"),
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        viewModel.switchBrowserMode(
+                                            if (isTorMode) BrowserMode.SURFACE else BrowserMode.TOR_ONION,
+                                        )
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Auto-Connect Tor & VPN") },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.VpnKey,
+                                            contentDescription = null,
+                                            tint = shieldColors.torAccent,
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("menu_auto_tor_vpn"),
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        viewModel.openTorVpnOnboarding(
+                                            pendingOnionUrl = activeTab.url.takeIf { activeTab.isOnionAddress },
+                                            autoStart = false,
+                                        )
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Tor Circuit & Bridge Diagnostics") },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Shield,
+                                            contentDescription = null,
+                                            tint = accentColor,
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("menu_tor_circuit_diagnostics"),
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        showCircuitDiagnostics = true
+                                    },
+                                )
+                                HorizontalDivider()
                                 if (!activeTab.isStartPage) {
                                     DropdownMenuItem(
                                         text = { Text("Install to Home Screen (PWA)") },
@@ -788,6 +843,56 @@ fun BrowserScreen(
                                         onOpenVpnConnect()
                                     },
                                 )
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (aviatorServerState.serverRunning) {
+                                                "${stringResource(R.string.local_gaming_menu_item)} (ON)"
+                                            } else {
+                                                stringResource(R.string.local_gaming_menu_item)
+                                            },
+                                            color = if (aviatorServerState.serverRunning) shieldColors.secureGreen else MaterialTheme.colorScheme.onSurface,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Rounded.FlightTakeoff,
+                                            contentDescription = null,
+                                            tint = if (aviatorServerState.serverRunning) shieldColors.secureGreen else accentColor,
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("menu_local_gaming_server"),
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onOpenLocalGamingServer()
+                                    },
+                                )
+                                if (!activeTab.isStartPage) {
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = if (uiState.aviatorAssist.isMonitoring) {
+                                                    "${stringResource(R.string.aviator_assist_menu_item)} (ON)"
+                                                } else {
+                                                    stringResource(R.string.aviator_assist_menu_item)
+                                                },
+                                                color = if (uiState.aviatorAssist.isMonitoring) shieldColors.secureGreen else MaterialTheme.colorScheme.onSurface,
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                Icons.Rounded.FlightTakeoff,
+                                                contentDescription = null,
+                                                tint = if (uiState.aviatorAssist.isMonitoring) shieldColors.secureGreen else shieldColors.warningAmber,
+                                            )
+                                        },
+                                        modifier = Modifier.testTag("menu_web_aviator_assist"),
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            viewModel.toggleAviatorAssistPanel()
+                                        },
+                                    )
+                                }
                                 HorizontalDivider()
                                 DropdownMenuItem(
                                     text = { Text("Bookmarks & History") },
@@ -947,24 +1052,79 @@ fun BrowserScreen(
                         onToggleFingerprint = viewModel::setFingerprintRandomization,
                         onToggleAdBlocker = viewModel::setTrackerBlocker,
                         onTogglePopupBlocker = viewModel::setPopupBlocker,
+                        onToggleDesktopMode = { enabled -> viewModel.setDesktopModeForTab(activeTab.id, enabled) },
                         onTestTorSocket = viewModel::testTorProxyConnection,
                         onOpenSecuritySettings = onOpenSecuritySettings,
                         vpnStatus = vpnTunnelStatus,
                         onConnectVpnAfterConsent = viewModel::startVpnTunnelAfterConsent,
                         onDisconnectVpn = viewModel::stopVpnTunnel,
                         onOpenVpnHub = onOpenVpnConnect,
+                        onOpenTorVpnOnboarding = {
+                            viewModel.openTorVpnOnboarding(pendingOnionUrl = null, autoStart = false)
+                        },
                         autoAgent = uiState.autoAgent,
                         onRunAutonomousTask = viewModel::startAutonomousTask,
                         onStopAutonomousTask = viewModel::stopAutonomousTask,
                         onOpenAutoAgentPanel = viewModel::openAutoAgentPanel,
                         onOpenGeminiAssistant = onOpenGeminiAssistant,
                         onOpenAiSetup = { showAiSetupDialog = true },
+                        aviatorServerState = aviatorServerState,
+                        onOpenLocalGamingServer = onOpenLocalGamingServer,
+                        onStartLocalGamingServer = { viewModel.startLocalAviatorServer() },
+                        onStopLocalGamingServer = viewModel::stopLocalAviatorServer,
                         modifier = Modifier.weight(1f),
                     )
                 }
             } else {
                 val cfg = uiState.securityConfig
                 Column(modifier = Modifier.fillMaxSize()) {
+                    if (LocalAviatorServer.isServerUrl(activeTab.url)) {
+                        Surface(
+                            color = shieldColors.secureGreen.copy(alpha = 0.16f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Row(
+                                    modifier = Modifier.weight(1f),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.FlightTakeoff,
+                                        contentDescription = null,
+                                        tint = shieldColors.secureGreen,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = "Local Gaming Server ON • DC Safe ~${"%.2f".format(aviatorServerState.suggestedCashOutX)}x",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                TextButton(
+                                    onClick = viewModel::stopLocalAviatorServer,
+                                    modifier = Modifier.testTag("web_banner_turn_off_gaming_server"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PowerSettingsNew,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Turn OFF", color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+                    }
                     if (effectiveNoScript && activeTab.blockedScriptsCount > 0) {
                         Surface(
                             color = shieldColors.warningAmberContainer.copy(alpha = 0.85f),
@@ -1121,6 +1281,7 @@ fun BrowserScreen(
                         visible = uiState.securityConfig.aiAssistantEnabled &&
                             uiState.autoAgent.isPanelExpanded &&
                             !uiState.tradePilot.isPanelExpanded &&
+                            !uiState.aviatorAssist.isPanelExpanded &&
                             fullscreenCustomView == null &&
                             !uiState.isOmniboxFocused,
                     ) {
@@ -1146,6 +1307,7 @@ fun BrowserScreen(
                     AnimatedVisibility(
                         visible = uiState.securityConfig.aiAssistantEnabled &&
                             uiState.tradePilot.isPanelExpanded &&
+                            !uiState.aviatorAssist.isPanelExpanded &&
                             fullscreenCustomView == null &&
                             !uiState.isOmniboxFocused,
                     ) {
@@ -1171,6 +1333,33 @@ fun BrowserScreen(
                                 onToggleLocalVisionMode = viewModel::setTradeLocalVisionMode,
                                 onSwitchToOnDeviceAndRetry = viewModel::switchTradeToOnDeviceAndRetry,
                                 onDismiss = viewModel::closeTradePilotPanel,
+                            )
+                        }
+                    }
+
+                    // Expandable Web Aviator Assist HUD docked cleanly ABOVE external web games
+                    AnimatedVisibility(
+                        visible = uiState.aviatorAssist.isPanelExpanded &&
+                            !activeTab.isStartPage &&
+                            fullscreenCustomView == null &&
+                            !uiState.isOmniboxFocused,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            AviatorWebAssistHudCard(
+                                assist = uiState.aviatorAssist,
+                                accentColor = accentColor,
+                                onStartAssist = viewModel::startAviatorWebAssist,
+                                onStopAssist = viewModel::stopAviatorWebAssist,
+                                onSetTargetX = viewModel::setAviatorAssistTargetX,
+                                onToggleAutoTap = viewModel::setAviatorAssistAutoTap,
+                                onTogglePinSpot = viewModel::toggleAviatorPinCashOutSpot,
+                                onManualTapCashOut = viewModel::triggerManualAviatorCashOutNow,
+                                onDismiss = viewModel::closeAviatorAssistPanel,
                             )
                         }
                     }
@@ -1222,6 +1411,115 @@ fun BrowserScreen(
                                 onClearIndicator = viewModel::clearAutoAgentTapIndicator,
                                 modifier = Modifier.fillMaxSize(),
                             )
+                            TradeTapIndicatorOverlay(
+                                normX = uiState.aviatorAssist.lastTapNormX,
+                                normY = uiState.aviatorAssist.lastTapNormY,
+                                actionLabel = uiState.aviatorAssist.lastTriggeredMultiplier?.let {
+                                    "CASH OUT ${"%.2f".format(it)}x"
+                                } ?: "CASH OUT",
+                                onClearIndicator = viewModel::clearAviatorAssistTapIndicator,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+
+                        // Spot pinning crosshair / persistent Cash-Out marker over WebView
+                        if (uiState.aviatorAssist.isPinningTapSpot ||
+                            (uiState.aviatorAssist.isPanelExpanded && uiState.aviatorAssist.pinnedCustomNormX != null)
+                        ) {
+                            AviatorSpotPinOverlay(
+                                pinnedNormX = uiState.aviatorAssist.pinnedCustomNormX,
+                                pinnedNormY = uiState.aviatorAssist.pinnedCustomNormY,
+                                isPinning = uiState.aviatorAssist.isPinningTapSpot,
+                                onSpotSelected = viewModel::pinCustomAviatorCashOutSpot,
+                                onCancelPinning = viewModel::toggleAviatorPinCashOutSpot,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+
+                        // Compact Top-Start Web Aviator Assist Quick Pill + One-Tap OFF button
+                        if (!uiState.aviatorAssist.isPanelExpanded &&
+                            !uiState.aviatorAssist.isPinningTapSpot &&
+                            fullscreenCustomView == null &&
+                            !uiState.isOmniboxFocused &&
+                            !uiState.tradePilot.isCapturingScreen &&
+                            !uiState.autoAgent.isCapturingScreen
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .align(Alignment.TopStart)
+                                    .padding(top = 8.dp, start = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (uiState.aviatorAssist.isMonitoring) shieldColors.secureGreen else accentColor.copy(alpha = 0.55f),
+                                    ),
+                                    shadowElevation = 4.dp,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .minimumInteractiveComponentSize()
+                                        .clickable(onClick = viewModel::toggleAviatorAssistPanel)
+                                        .testTag("aviator_assist_quick_pill"),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.FlightTakeoff,
+                                            contentDescription = stringResource(R.string.aviator_assist_menu_item),
+                                            tint = if (uiState.aviatorAssist.isMonitoring) shieldColors.secureGreen else shieldColors.warningAmber,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Text(
+                                            text = if (uiState.aviatorAssist.isMonitoring) {
+                                                stringResource(R.string.aviator_assist_active_pill)
+                                            } else {
+                                                stringResource(R.string.aviator_assist_quick_pill)
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (uiState.aviatorAssist.isMonitoring) shieldColors.secureGreen else MaterialTheme.colorScheme.onSurface,
+                                        )
+                                    }
+                                }
+                                if (uiState.aviatorAssist.isMonitoring) {
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.94f),
+                                        shadowElevation = 4.dp,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .minimumInteractiveComponentSize()
+                                            .clickable(onClick = viewModel::stopAviatorWebAssist)
+                                            .testTag("aviator_assist_quick_off_pill"),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.PowerSettingsNew,
+                                                contentDescription = "Turn OFF Web Aviator Assist",
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                            Text(
+                                                text = "OFF",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.error,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         // Compact Top-Right AI Controls (hidden when AI switched OFF, expanded, or capturing)
@@ -1254,7 +1552,12 @@ fun BrowserScreen(
                                 proxyEndpoint = uiState.securityConfig.torEndpoint,
                                 onRetry = { viewModel.reloadOrStop() },
                                 onSwitchToSurface = { viewModel.switchBrowserMode(BrowserMode.SURFACE) },
-                                onOpenOrbot = { TorProxyController.launchOrbot(context) },
+                                onAutoConnectTorVpn = {
+                                    viewModel.openTorVpnOnboarding(
+                                        pendingOnionUrl = activeTab.url.takeIf { activeTab.isOnionAddress },
+                                        autoStart = true,
+                                    )
+                                },
                                 onOpenProxySettings = onOpenSecuritySettings,
                             )
                         }
@@ -1538,7 +1841,16 @@ fun BrowserScreen(
             onToggleThirdPartyCookies = viewModel::setBlockThirdPartyCookies,
             onToggleBackgroundLiveService = viewModel::setBackgroundLiveServiceEnabled,
             onToggleBackgroundMedia = viewModel::setBackgroundMediaPlayback,
+            onToggleDesktopMode = { enabled -> viewModel.setDesktopModeForTab(activeTab.id, enabled) },
+            onSelectBrowserMode = viewModel::switchBrowserMode,
             onRotateSeed = viewModel::regenerateFingerprintSeed,
+            onOpenTorVpnOnboarding = {
+                showQuickShields = false
+                viewModel.openTorVpnOnboarding(
+                    pendingOnionUrl = activeTab.url.takeIf { activeTab.isOnionAddress },
+                    autoStart = false,
+                )
+            },
             onOpenCircuitDiagnostics = {
                 showQuickShields = false
                 showCircuitDiagnostics = true
@@ -1563,6 +1875,24 @@ fun BrowserScreen(
 
     if (uiState.showDisclaimerDialog) {
         DisclaimerDialog(onAccept = viewModel::acceptDisclaimer)
+    }
+
+    if (uiState.torVpnOnboarding.isSheetVisible && !uiState.showDisclaimerDialog) {
+        TorVpnOnboardingSheet(
+            state = uiState.torVpnOnboarding,
+            config = uiState.securityConfig,
+            vpnStatus = vpnTunnelStatus,
+            torProxyState = uiState.torProxyState,
+            onAutoConnect = { vpnGrantedNow ->
+                viewModel.startAutomaticTorVpnSetup(vpnConsentGrantedNow = vpnGrantedNow)
+            },
+            onOpenInstalledTorApp = viewModel::launchInstalledTorAppFromOnboarding,
+            onInstallOrbot = viewModel::installOrbotFromOnboarding,
+            onContinueWithVpnOnly = viewModel::continueWithVpnOnlyFromOnboarding,
+            onFinishReady = viewModel::finishOnboardingReady,
+            onToggleAutoVpnInTorMode = viewModel::setAutoConnectVpnInTorMode,
+            onDismiss = { viewModel.dismissTorVpnOnboarding(markCompleted = true) },
+        )
     }
 
     uiState.pendingDownload?.let { pending ->
@@ -1644,138 +1974,13 @@ fun BrowserScreen(
 }
 
 @Composable
-private fun DualModeSwitcher(
-    currentMode: BrowserMode,
-    onSelectMode: (BrowserMode) -> Unit,
-) {
-    val shieldColors = LocalShieldColors.current
-    Surface(
-        shape = CircleShape,
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)),
-    ) {
-        Row(
-            modifier = Modifier.padding(3.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            ModePill(
-                label = "Surface",
-                icon = Icons.Rounded.Language,
-                selected = currentMode == BrowserMode.SURFACE,
-                accent = shieldColors.surfaceAccent,
-                testTag = "mode_surface_button",
-                onClick = { onSelectMode(BrowserMode.SURFACE) },
-            )
-            ModePill(
-                label = "Tor .onion",
-                icon = Icons.Rounded.Security,
-                selected = currentMode == BrowserMode.TOR_ONION,
-                accent = shieldColors.torAccent,
-                testTag = "mode_tor_button",
-                onClick = { onSelectMode(BrowserMode.TOR_ONION) },
-            )
-        }
-    }
-}
-
-@Composable
-private fun ModePill(
-    label: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    selected: Boolean,
-    accent: androidx.compose.ui.graphics.Color,
-    testTag: String,
-    onClick: () -> Unit,
-) {
-    Surface(
-        shape = CircleShape,
-        color = if (selected) accent.copy(alpha = 0.22f) else androidx.compose.ui.graphics.Color.Transparent,
-        border = if (selected) BorderStroke(1.dp, accent.copy(alpha = 0.65f)) else null,
-        modifier = Modifier
-            .clip(CircleShape)
-            .clickable(onClick = onClick)
-            .testTag(testTag),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(14.dp),
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelLarge,
-                color = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-}
-
-@Composable
-private fun ProxyStatusChip(
-    mode: BrowserMode,
-    proxyState: TorProxyState,
-    noScriptEnabled: Boolean,
-    onClick: () -> Unit,
-) {
-    val shieldColors = LocalShieldColors.current
-    val (label, color) = when {
-        mode == BrowserMode.TOR_ONION && proxyState is TorProxyState.Connected ->
-            "TOR OK" to shieldColors.secureGreen
-        mode == BrowserMode.TOR_ONION && proxyState is TorProxyState.Unreachable ->
-            "NO TOR" to shieldColors.warningAmber
-        mode == BrowserMode.TOR_ONION ->
-            "TOR" to shieldColors.torAccent
-        noScriptEnabled ->
-            "NO-JS" to shieldColors.warningAmber
-        else ->
-            "SHIELD" to shieldColors.surfaceAccent
-    }
-
-    Surface(
-        shape = CircleShape,
-        color = color.copy(alpha = 0.14f),
-        border = BorderStroke(1.dp, color.copy(alpha = 0.5f)),
-        modifier = Modifier
-            .clip(CircleShape)
-            .clickable(onClick = onClick)
-            .testTag("proxy_status_chip"),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(color),
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = color,
-                fontWeight = FontWeight.Bold,
-            )
-        }
-    }
-}
-
-@Composable
 private fun WebErrorOverlay(
     tab: BrowserTab,
     torProxyState: TorProxyState,
     proxyEndpoint: String,
     onRetry: () -> Unit,
     onSwitchToSurface: () -> Unit,
-    onOpenOrbot: () -> Unit,
+    onAutoConnectTorVpn: () -> Unit,
     onOpenProxySettings: () -> Unit,
 ) {
     val shieldColors = LocalShieldColors.current
@@ -1830,7 +2035,7 @@ private fun WebErrorOverlay(
                         color = shieldColors.warningAmberContainer.copy(alpha = 0.45f),
                     ) {
                         Text(
-                            text = "No local Tor daemon detected at $proxyEndpoint. Start Orbot (Tor Proxy) or point OnionShield to a running SOCKS5/HTTP Tor node.",
+                            text = "No local Tor daemon detected at $proxyEndpoint. Tap Auto-Connect Tor & VPN to detect running ports or start Orbot seamlessly.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.padding(12.dp),
@@ -1850,12 +2055,15 @@ private fun WebErrorOverlay(
                         Text("Retry")
                     }
                     if (tab.mode == BrowserMode.TOR_ONION) {
-                        OutlinedButton(
-                            onClick = onOpenOrbot,
-                            modifier = Modifier.weight(1f),
+                        Button(
+                            onClick = onAutoConnectTorVpn,
+                            colors = ButtonDefaults.buttonColors(containerColor = shieldColors.torAccent),
+                            modifier = Modifier
+                                .weight(1.3f)
+                                .testTag("error_auto_connect_tor_button"),
                             contentPadding = PaddingValues(vertical = 10.dp),
                         ) {
-                            Text("Launch Orbot")
+                            Text("Auto-Connect Tor & VPN", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }

@@ -29,6 +29,7 @@ import com.example.ui.screens.CloudSyncRoute
 import com.example.ui.screens.DownloadsScreen
 import com.example.ui.screens.GeminiChatScreen
 import com.example.ui.screens.LibraryScreen
+import com.example.ui.screens.LocalGamingServerScreen
 import com.example.ui.screens.SecuritySettingsScreen
 import com.example.ui.screens.SessionGuardScreen
 import com.example.ui.screens.VaultScreen
@@ -131,6 +132,9 @@ class MainActivity : FragmentActivity() {
                             },
                             onOpenGeminiAssistant = {
                                 navController.navigate(Routes.ROUTE_GEMINI_ASSISTANT)
+                            },
+                            onOpenLocalGamingServer = {
+                                navController.navigate(Routes.ROUTE_LOCAL_GAMING_SERVER)
                             },
                         )
                     }
@@ -298,6 +302,25 @@ class MainActivity : FragmentActivity() {
                             onNavigateBack = { navController.popBackStack() },
                         )
                     }
+
+                    composable(Routes.ROUTE_LOCAL_GAMING_SERVER) {
+                        val aviatorServerState by browserViewModel.aviatorServerState.collectAsStateWithLifecycle()
+                        LocalGamingServerScreen(
+                            serverState = aviatorServerState,
+                            onStartServer = browserViewModel::startLocalAviatorServer,
+                            onStopServer = browserViewModel::stopLocalAviatorServer,
+                            onSetGameEnabled = browserViewModel::setLocalAviatorGameEnabled,
+                            onPlaceBet = browserViewModel::placeLocalAviatorBet,
+                            onCashOut = browserViewModel::cashOutLocalAviator,
+                            onUpdateConfig = browserViewModel::updateLocalAviatorConfig,
+                            onResetBalance = browserViewModel::resetLocalAviatorBalance,
+                            onOpenInWebTab = {
+                                browserViewModel.openLocalAviatorInBrowserTab()
+                                navController.popBackStack()
+                            },
+                            onNavigateBack = { navController.popBackStack() },
+                        )
+                    }
                     }
 
                     if (uiState.isAppLocked) {
@@ -334,6 +357,13 @@ class MainActivity : FragmentActivity() {
             }
         }
         super.onStop()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (::sharedBrowserViewModel.isInitialized) {
+            sharedBrowserViewModel.onMemoryTrim(level)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {

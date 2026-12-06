@@ -38,15 +38,53 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
+import com.example.data.BatteryPerformanceProfile
 import com.example.data.BrowserMode
 import com.example.data.PendingDownloadRequest
 import com.example.data.SecurityConfig
+import com.example.gaming.AviatorWebAssistEngine
+import com.example.gaming.AviatorWebDomSnapshot
+import com.example.gaming.LocalAviatorServer
 import com.example.ui.components.IdempotentActionMode
 import com.example.ui.components.SafeActionModeCallback2
 import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+
+object BatteryOptimizationPolicy {
+    fun shouldKeepBackgroundWebAlive(
+        isMediaPlaying: Boolean,
+        backgroundLiveServiceEnabled: Boolean,
+    ): Boolean = isMediaPlaying || backgroundLiveServiceEnabled
+
+    fun shouldAcquirePowerLocks(
+        isMediaPlaying: Boolean,
+        backgroundLiveServiceEnabled: Boolean,
+    ): Boolean = isMediaPlaying || backgroundLiveServiceEnabled
+
+    fun selectEvictableTabIds(
+        accessOrderOldestFirst: List<String>,
+        activeTabId: String,
+        playingMediaTabIds: Set<String>,
+        maxCachedTabs: Int,
+    ): List<String> {
+        val limit = maxCachedTabs.coerceAtLeast(1)
+        if (accessOrderOldestFirst.size <= limit) return emptyList()
+        var toRemove = accessOrderOldestFirst.size - limit
+        val evicted = mutableListOf<String>()
+        for (tabId in accessOrderOldestFirst) {
+            if (toRemove <= 0) break
+            if (tabId == activeTabId || playingMediaTabIds.contains(tabId)) continue
+            evicted.add(tabId)
+            toRemove--
+        }
+        return evicted
+    }
+}
 
 interface WebViewEventCallbacks {
     fun onPageStarted(tabId: String, url: String)
@@ -148,8 +186,17 @@ class WebViewPool(
     private val pendingBlobDownloads = ConcurrentHashMap<String, (SavedDownloadResult) -> Unit>()
     private val softwareLayerTabs = mutableSetOf<String>()
     private val authenticatedHosts = ConcurrentHashMap.newKeySet<String>()
+    private val desktopModeTabs = ConcurrentHashMap<String, Boolean>()
+    private val tabAccessOrder = mutableListOf<String>()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val cookieFlushExecutor = Executors.newSingleThreadScheduledExecutor()
+    private var pendingCookieFlush: ScheduledFuture<*>? = null
+    private var activeTabId: String? = null
+    private var lastScriptCacheKey: String? = null
+    private var lastScriptCacheBody: String? = null
     private var currentConfig: SecurityConfig = SecurityConfig()
+
+    fun pooledTabCount(): Int = pool.size
 
     fun updateAuthenticatedHosts(hosts: Set<String>) {
         authenticatedHosts.clear()
@@ -158,17 +205,32 @@ class WebViewPool(
             .forEach { authenticatedHosts.add(it) }
     }
 
-    fun flushCookies() {
-        runCatching { CookieManager.getInstance().flush() }
+    fun flushCookies(immediate: Boolean = false) {
+        pendingCookieFlush?.cancel(false)
+        val delayMs = if (immediate) 0L else 1800L
+        pendingCookieFlush = runCatching {
+            cookieFlushExecutor.schedule(
+                { runCatching { CookieManager.getInstance().flush() } },
+                delayMs,
+                TimeUnit.MILLISECONDS,
+            )
+        }.getOrNull()
     }
 
     fun updateSecurityConfig(config: SecurityConfig) {
         currentConfig = config
         injectedScriptKeysForTab.clear()
+        lastScriptCacheKey = null
+        lastScriptCacheBody = null
         pool.forEach { (tabId, webView) ->
             val seed = (webView.tag as? String) ?: "DEFAULT"
             applySettingsToWebView(tabId, webView, config, seed)
-            injectHardeningScript(tabId, webView, tabCurrentUrls[tabId].orEmpty(), seed)
+            if (tabId == activeTabId || playingMediaTabs.containsKey(tabId)) {
+                injectHardeningScript(tabId, webView, tabCurrentUrls[tabId].orEmpty(), seed)
+            }
+        }
+        activeTabId?.let { currentActive ->
+            applyTabPowerPolicy(currentActive, config.batteryProfile)
         }
     }
 
@@ -179,6 +241,8 @@ class WebViewPool(
         hostContext: Context? = null,
     ): WebView {
         currentConfig = config
+        activeTabId = tabId
+        touchTabAccess(tabId)
         if (hostContext != null) {
             contextWrappers[tabId]?.baseContext = hostContext
         }
@@ -191,20 +255,104 @@ class WebViewPool(
                 webView.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
             }
             applySettingsToWebView(tabId, webView, config, seed)
+            applyTabPowerPolicy(tabId, config.batteryProfile)
         }
     }
 
     fun loadUrlForTab(tabId: String, seed: String, config: SecurityConfig, url: String) {
         tabCurrentUrls[tabId] = url
         val webView = getOrCreateWebView(tabId, seed, config)
+        webView.onResume()
+        webView.resumeTimers()
         webView.loadUrl(url)
+    }
+
+    fun setActiveTab(tabId: String, profile: BatteryPerformanceProfile = currentConfig.batteryProfile) {
+        activeTabId = tabId
+        if (pool.containsKey(tabId)) {
+            touchTabAccess(tabId)
+        }
+        mainHandler.post {
+            applyTabPowerPolicy(tabId, profile)
+        }
+    }
+
+    fun trimIdleTabs(keepTabId: String = activeTabId.orEmpty(), maxKeep: Int = 1) {
+        mainHandler.post {
+            val evictIds = BatteryOptimizationPolicy.selectEvictableTabIds(
+                accessOrderOldestFirst = tabAccessOrder.toList(),
+                activeTabId = keepTabId,
+                playingMediaTabIds = playingMediaTabs.keys.toSet(),
+                maxCachedTabs = maxKeep,
+            )
+            evictIds.forEach { destroyTabWebView(it) }
+        }
+    }
+
+    private fun touchTabAccess(tabId: String) {
+        tabAccessOrder.remove(tabId)
+        tabAccessOrder.add(tabId)
+    }
+
+    private fun applyTabPowerPolicy(activeId: String, profile: BatteryPerformanceProfile) {
+        pool.forEach { (tabId, wv) ->
+            val isMediaPlaying = playingMediaTabs.containsKey(tabId)
+            if (tabId == activeId || isMediaPlaying) {
+                runCatching {
+                    wv.onResume()
+                    wv.resumeTimers()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                    }
+                }
+            } else if (profile.pauseInactiveTabs) {
+                runCatching {
+                    (wv as? BackgroundCapableWebView)?.keepMediaAliveInBackground = false
+                    wv.onPause()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_WAIVED, true)
+                    }
+                }
+            }
+        }
+        val evictIds = BatteryOptimizationPolicy.selectEvictableTabIds(
+            accessOrderOldestFirst = tabAccessOrder.toList(),
+            activeTabId = activeId,
+            playingMediaTabIds = playingMediaTabs.keys.toSet(),
+            maxCachedTabs = profile.maxCachedTabs,
+        )
+        evictIds.forEach { destroyTabWebView(it) }
     }
 
     fun getWebView(tabId: String): WebView? = pool[tabId]
 
+    fun setTabDesktopMode(
+        tabId: String,
+        enabled: Boolean,
+        seed: String,
+        config: SecurityConfig,
+        urlOverride: String? = null,
+    ) {
+        currentConfig = config
+        if (enabled) {
+            desktopModeTabs[tabId] = true
+        } else {
+            desktopModeTabs.remove(tabId)
+        }
+        injectedScriptKeysForTab.remove(tabId)
+        pool[tabId]?.let { webView ->
+            webView.tag = seed
+            applySettingsToWebView(tabId, webView, config, seed, urlOverride)
+        }
+    }
+
+    fun isTabDesktopMode(tabId: String): Boolean = desktopModeTabs[tabId] == true
+
     fun destroyTabWebView(tabId: String) {
+        tabAccessOrder.remove(tabId)
         tabCurrentUrls.remove(tabId)
         injectedScriptKeysForTab.remove(tabId)
+        desktopModeTabs.remove(tabId)
         playingMediaTabs.remove(tabId)
         syncGlobalMediaRuntime()
         softwareLayerTabs.remove(tabId)
@@ -223,28 +371,51 @@ class WebViewPool(
 
     fun onAppBackgrounded(keepMediaAlive: Boolean) {
         if (currentConfig.browserMode == BrowserMode.SURFACE) {
-            flushCookies()
+            flushCookies(immediate = true)
         }
         mainHandler.post {
-            pool.values.forEach { wv ->
+            if (!keepMediaAlive) {
+                pool.values.forEach { wv ->
+                    runCatching {
+                        (wv as? BackgroundCapableWebView)?.keepMediaAliveInBackground = false
+                        wv.evaluateJavascript("window.__osSetAppBackground && window.__osSetAppBackground(true);", null)
+                        wv.onPause()
+                        wv.pauseTimers()
+                    }
+                }
+                return@post
+            }
+
+            pool.forEach { (tabId, wv) ->
+                val isPlayingThisTab = playingMediaTabs.containsKey(tabId)
+                val keepThisTab = isPlayingThisTab ||
+                    (playingMediaTabs.isEmpty() && tabId == activeTabId && currentConfig.backgroundLiveServiceEnabled)
                 runCatching {
+                    (wv as? BackgroundCapableWebView)?.keepMediaAliveInBackground =
+                        keepThisTab && currentConfig.backgroundMediaPlaybackEnabled
                     wv.evaluateJavascript("window.__osSetAppBackground && window.__osSetAppBackground(true);", null)
-                    if (keepMediaAlive) {
+                    if (keepThisTab) {
                         wv.onResume()
                         wv.resumeTimers()
-                        wv.evaluateJavascript("window.__osBgMediaResumeIfNeeded && window.__osBgMediaResumeIfNeeded();", null)
+                        if (isPlayingThisTab) {
+                            wv.evaluateJavascript("window.__osBgMediaResumeIfNeeded && window.__osBgMediaResumeIfNeeded();", null)
+                        }
+                    } else {
+                        wv.onPause()
                     }
                 }
             }
         }
-        if (!keepMediaAlive) return
-        listOf(150L, 450L, 1000L, 2200L).forEach { delayMs ->
+        if (!keepMediaAlive || playingMediaTabs.isEmpty()) return
+        listOf(250L, 900L).forEach { delayMs ->
             mainHandler.postDelayed({
-                pool.values.forEach { wv ->
-                    runCatching {
-                        wv.onResume()
-                        wv.resumeTimers()
-                        wv.evaluateJavascript("window.__osBgMediaResumeIfNeeded && window.__osBgMediaResumeIfNeeded();", null)
+                playingMediaTabs.keys.forEach { tabId ->
+                    pool[tabId]?.let { wv ->
+                        runCatching {
+                            wv.onResume()
+                            wv.resumeTimers()
+                            wv.evaluateJavascript("window.__osBgMediaResumeIfNeeded && window.__osBgMediaResumeIfNeeded();", null)
+                        }
                     }
                 }
             }, delayMs)
@@ -253,10 +424,15 @@ class WebViewPool(
 
     fun onAppForegrounded() {
         mainHandler.post {
-            pool.values.forEach { wv ->
+            pool.forEach { (tabId, wv) ->
+                val shouldResume = tabId == activeTabId ||
+                    playingMediaTabs.containsKey(tabId) ||
+                    !currentConfig.batteryProfile.pauseInactiveTabs
                 runCatching {
-                    wv.onResume()
-                    wv.resumeTimers()
+                    if (shouldResume) {
+                        wv.onResume()
+                        wv.resumeTimers()
+                    }
                     wv.evaluateJavascript("window.__osSetAppBackground && window.__osSetAppBackground(false);", null)
                 }
             }
@@ -655,6 +831,35 @@ class WebViewPool(
         }
     }
 
+    fun scanAviatorWebDom(
+        tabId: String,
+        onResult: (AviatorWebDomSnapshot) -> Unit,
+    ) {
+        val wv = pool[tabId]
+        if (wv == null) {
+            onResult(AviatorWebDomSnapshot())
+            return
+        }
+        mainHandler.post {
+            runCatching {
+                wv.evaluateJavascript(AviatorWebAssistEngine.AVIATOR_WEB_DOM_SCAN_SCRIPT) { raw ->
+                    onResult(AviatorWebAssistEngine.parseDomSnapshotJson(raw))
+                }
+            }.onFailure {
+                onResult(AviatorWebDomSnapshot())
+            }
+        }
+    }
+
+    fun tapAviatorCashOut(
+        tabId: String,
+        normX: Float,
+        normY: Float,
+        onResult: (Boolean) -> Unit,
+    ) {
+        clickDomOrTouch(tabId, normX, normY, onResult)
+    }
+
     fun executeDomTypeText(
         tabId: String,
         normX: Float,
@@ -754,11 +959,13 @@ class WebViewPool(
         val siteAllowed = TrackerAndUrlEngine.isSiteWhitelisted(url, currentConfig.adBlockWhitelistHosts)
         val isAuthFlow = currentConfig.browserMode == BrowserMode.SURFACE && isAuthFlowUrl(url)
         val jsDisabled = isJsDisabledForTab(tabId, currentConfig, url)
+        val isDesktop = desktopModeTabs[tabId] == true
         return listOf(
             host,
             seed,
             currentConfig.browserMode.name,
             jsDisabled,
+            isDesktop,
             currentConfig.webRtcLeakProtectionEnabled,
             currentConfig.fingerprintRandomizationEnabled && !isAuthFlow,
             currentConfig.trackerBlockerEnabled && currentConfig.cosmeticAdBlockEnabled && !siteAllowed && !isAuthFlow,
@@ -780,29 +987,37 @@ class WebViewPool(
         if (skipIfSameDocumentConfig && injectedScriptKeysForTab[tabId] == scriptKey) {
             return
         }
-        val siteAllowed = TrackerAndUrlEngine.isSiteWhitelisted(url, currentConfig.adBlockWhitelistHosts)
-        val isAuthFlow = currentConfig.browserMode == BrowserMode.SURFACE && isAuthFlowUrl(url)
-        val hardeningScript = PrivacyScripts.buildHardeningScript(
-            seed = resolvedSeed,
-            enableWebRtcGuard = currentConfig.webRtcLeakProtectionEnabled,
-            enableFingerprintRandomization = currentConfig.fingerprintRandomizationEnabled && !isAuthFlow,
-            mode = currentConfig.browserMode,
-            enableCosmeticAdBlock = currentConfig.trackerBlockerEnabled && currentConfig.cosmeticAdBlockEnabled && !siteAllowed && !isAuthFlow,
-            enablePopupGuard = currentConfig.popupBlockerEnabled && !siteAllowed && !isAuthFlow,
-            enableBackgroundMediaPlayback = currentConfig.backgroundMediaPlaybackEnabled,
-        )
-        val blobHelperScript = PrivacyScripts.buildBlobDownloadHelperScript()
-        val webGlGuardScript = PrivacyScripts.buildWebGlMipmapGuardScript()
-        injectedScriptKeysForTab[tabId] = scriptKey
-        val combinedScript = buildString {
-            append(webGlGuardScript)
-            append('\n')
-            if (hardeningScript.isNotEmpty()) {
-                append(hardeningScript)
+        val combinedScript = if (lastScriptCacheKey == scriptKey && lastScriptCacheBody != null) {
+            lastScriptCacheBody!!
+        } else {
+            val siteAllowed = TrackerAndUrlEngine.isSiteWhitelisted(url, currentConfig.adBlockWhitelistHosts)
+            val isAuthFlow = currentConfig.browserMode == BrowserMode.SURFACE && isAuthFlowUrl(url)
+            val hardeningScript = PrivacyScripts.buildHardeningScript(
+                seed = resolvedSeed,
+                enableWebRtcGuard = currentConfig.webRtcLeakProtectionEnabled,
+                enableFingerprintRandomization = currentConfig.fingerprintRandomizationEnabled && !isAuthFlow,
+                mode = currentConfig.browserMode,
+                enableCosmeticAdBlock = currentConfig.trackerBlockerEnabled && currentConfig.cosmeticAdBlockEnabled && !siteAllowed && !isAuthFlow,
+                enablePopupGuard = currentConfig.popupBlockerEnabled && !siteAllowed && !isAuthFlow,
+                enableBackgroundMediaPlayback = currentConfig.backgroundMediaPlaybackEnabled,
+                isDesktopMode = desktopModeTabs[tabId] == true,
+            )
+            val blobHelperScript = PrivacyScripts.buildBlobDownloadHelperScript()
+            val webGlGuardScript = PrivacyScripts.buildWebGlMipmapGuardScript()
+            buildString {
+                append(webGlGuardScript)
                 append('\n')
+                if (hardeningScript.isNotEmpty()) {
+                    append(hardeningScript)
+                    append('\n')
+                }
+                append(blobHelperScript)
+            }.also { built ->
+                lastScriptCacheKey = scriptKey
+                lastScriptCacheBody = built
             }
-            append(blobHelperScript)
         }
+        injectedScriptKeysForTab[tabId] = scriptKey
         webView.evaluateJavascript(combinedScript, null)
     }
 
@@ -871,6 +1086,7 @@ class WebViewPool(
         contextWrappers.clear()
         tabCurrentUrls.clear()
         softwareLayerTabs.clear()
+        desktopModeTabs.clear()
     }
 
     fun shredAllSessions() {
@@ -900,11 +1116,14 @@ class WebViewPool(
         tabCurrentUrls.clear()
         softwareLayerTabs.clear()
         authenticatedHosts.clear()
+        desktopModeTabs.clear()
     }
 
     private fun isJsDisabledForTab(tabId: String, config: SecurityConfig, urlOverride: String? = null): Boolean {
+        val effectiveUrl = urlOverride ?: tabCurrentUrls[tabId]
+        if (LocalAviatorServer.isServerUrl(effectiveUrl)) return false
         if (!config.noScriptEnabled) return false
-        val host = TrackerAndUrlEngine.normalizeHost(urlOverride ?: tabCurrentUrls[tabId])
+        val host = TrackerAndUrlEngine.normalizeHost(effectiveUrl)
         if (host != null && config.trustedJsHosts.contains(host)) {
             return false
         }
@@ -1114,12 +1333,9 @@ class WebViewPool(
                 }
 
                 val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
-                val targetUa = if (currentConfig.fingerprintRandomizationEnabled) {
-                    PrivacyScripts.profileForSeed(seed, currentConfig.browserMode).userAgent
-                } else {
-                    null
-                }
-                val popupWebView = WebView(wrapperContext).apply {
+                val targetUa = resolveUserAgentForTab(tabId, currentConfig, seed)
+                val popupWebView = BackgroundCapableWebView(wrapperContext).apply {
+                    keepMediaAliveInBackground = currentConfig.backgroundMediaPlaybackEnabled
                     layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1158,9 +1374,7 @@ class WebViewPool(
                             childView: WebView?,
                             detail: RenderProcessGoneDetail?,
                         ): Boolean {
-                            if (detail?.didCrash() == false) {
-                                softwareLayerTabs.add(tabId)
-                            }
+                            softwareLayerTabs.add(tabId)
                             callbacks.onClosePopupWebView(childView ?: this@apply)
                             return true
                         }
@@ -1478,10 +1692,8 @@ class WebViewPool(
                 view: WebView?,
                 detail: RenderProcessGoneDetail?,
             ): Boolean {
-                if (detail?.didCrash() == false) {
-                    // System/GPU renderer eviction (e.g. missing rendernode): fall back to software layer on retry
-                    softwareLayerTabs.add(tabId)
-                }
+                // System/GPU renderer eviction or crash (e.g. missing rendernode): fall back to software layer on retry
+                softwareLayerTabs.add(tabId)
                 pool.remove(tabId)
                 tabCurrentUrls.remove(tabId)
                 injectedScriptKeysForTab.remove(tabId)
@@ -1648,17 +1860,21 @@ class WebViewPool(
         settings.displayZoomControls = false
         settings.useWideViewPort = true
         settings.loadWithOverviewMode = true
+        settings.cacheMode = if (config.browserMode == BrowserMode.SURFACE) {
+            WebSettings.LOAD_DEFAULT
+        } else {
+            WebSettings.LOAD_NO_CACHE
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            settings.offscreenPreRaster = false
+        }
         settings.mixedContentMode = if (config.httpsEverywhereEnabled) {
             WebSettings.MIXED_CONTENT_NEVER_ALLOW
         } else {
             WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         }
 
-        val targetUa = if (config.fingerprintRandomizationEnabled) {
-            PrivacyScripts.profileForSeed(seed, config.browserMode).userAgent
-        } else {
-            null
-        }
+        val targetUa = resolveUserAgentForTab(tabId, config, seed)
         if (settings.userAgentString != targetUa) {
             settings.userAgentString = targetUa
         }
@@ -1682,6 +1898,19 @@ class WebViewPool(
             val allowThirdParty = !config.blockThirdPartyCookies ||
                 (config.browserMode == BrowserMode.SURFACE && isAccountSessionHost(effectiveUrl, authenticatedHosts))
             cookieManager.setAcceptThirdPartyCookies(webView, allowThirdParty)
+        }
+    }
+
+    private fun resolveUserAgentForTab(
+        tabId: String,
+        config: SecurityConfig,
+        seed: String,
+    ): String? {
+        val isDesktop = desktopModeTabs[tabId] == true
+        return when {
+            isDesktop -> PrivacyScripts.profileForSeed(seed, config.browserMode, isDesktopMode = true).userAgent
+            config.fingerprintRandomizationEnabled -> PrivacyScripts.profileForSeed(seed, config.browserMode, isDesktopMode = false).userAgent
+            else -> null
         }
     }
 

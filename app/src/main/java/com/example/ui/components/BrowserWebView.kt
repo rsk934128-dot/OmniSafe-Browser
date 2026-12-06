@@ -244,9 +244,7 @@ private fun createStandaloneHardenedWebView(
                 view: WebView?,
                 detail: RenderProcessGoneDetail?,
             ): Boolean {
-                if (detail?.didCrash() == false) {
-                    onGpuRendererEvicted()
-                }
+                onGpuRendererEvicted()
                 if (view != null) {
                     (view as? BackgroundCapableWebView)?.dismissActiveActionMode()
                     view.clearFocus()

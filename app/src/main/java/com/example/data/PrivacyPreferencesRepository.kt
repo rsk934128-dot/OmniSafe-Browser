@@ -68,6 +68,10 @@ class PrivacyPreferencesRepository(private val context: Context) {
         val AUTHENTICATED_SESSION_HOSTS = stringSetPreferencesKey("authenticated_session_hosts")
         val AI_ASSISTANT_ENABLED = booleanPreferencesKey("ai_assistant_enabled")
         val TRADE_LEARNING_PROFILE = stringPreferencesKey("trade_learning_profile")
+        val TOR_VPN_ONBOARDING_COMPLETED = booleanPreferencesKey("tor_vpn_onboarding_completed")
+        val AUTO_CONNECT_VPN_IN_TOR_MODE = booleanPreferencesKey("auto_connect_vpn_in_tor_mode")
+        val AUTO_DISCOVER_TOR_PORT = booleanPreferencesKey("auto_discover_tor_port")
+        val BATTERY_PERFORMANCE_PROFILE = stringPreferencesKey("battery_performance_profile")
     }
 
     val securityConfig: Flow<SecurityConfig> = context.privacyDataStore.data.map { prefs ->
@@ -118,6 +122,12 @@ class PrivacyPreferencesRepository(private val context: Context) {
             vpnProfile = prefs[Keys.VPN_PROFILE]?.let {
                 runCatching { VpnServerProfile.valueOf(it) }.getOrNull()
             } ?: VpnServerProfile.CLOUDFLARE_WARP,
+            torVpnOnboardingCompleted = prefs[Keys.TOR_VPN_ONBOARDING_COMPLETED] ?: false,
+            autoConnectVpnInTorMode = prefs[Keys.AUTO_CONNECT_VPN_IN_TOR_MODE] ?: true,
+            autoDiscoverTorPort = prefs[Keys.AUTO_DISCOVER_TOR_PORT] ?: true,
+            batteryProfile = prefs[Keys.BATTERY_PERFORMANCE_PROFILE]?.let {
+                runCatching { BatteryPerformanceProfile.valueOf(it) }.getOrNull()
+            } ?: BatteryPerformanceProfile.BALANCED,
         )
     }
 
@@ -445,6 +455,30 @@ class PrivacyPreferencesRepository(private val context: Context) {
     suspend fun resetTradeLearningProfile() {
         context.privacyDataStore.edit {
             it.remove(Keys.TRADE_LEARNING_PROFILE)
+        }
+    }
+
+    suspend fun setTorVpnOnboardingCompleted(completed: Boolean) {
+        context.privacyDataStore.edit {
+            it[Keys.TOR_VPN_ONBOARDING_COMPLETED] = completed
+        }
+    }
+
+    suspend fun setAutoConnectVpnInTorMode(enabled: Boolean) {
+        context.privacyDataStore.edit {
+            it[Keys.AUTO_CONNECT_VPN_IN_TOR_MODE] = enabled
+        }
+    }
+
+    suspend fun setAutoDiscoverTorPort(enabled: Boolean) {
+        context.privacyDataStore.edit {
+            it[Keys.AUTO_DISCOVER_TOR_PORT] = enabled
+        }
+    }
+
+    suspend fun setBatteryPerformanceProfile(profile: BatteryPerformanceProfile) {
+        context.privacyDataStore.edit {
+            it[Keys.BATTERY_PERFORMANCE_PROFILE] = profile.name
         }
     }
 }

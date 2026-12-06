@@ -24,6 +24,32 @@ enum class CircuitPrivacyLevel(
     ),
 }
 
+enum class BatteryPerformanceProfile(
+    val label: String,
+    val summary: String,
+    val maxCachedTabs: Int,
+    val pauseInactiveTabs: Boolean,
+) {
+    BALANCED(
+        label = "Balanced (Daily)",
+        summary = "Fast HTTP cache, pauses background tabs, zero idle wake locks",
+        maxCachedTabs = 4,
+        pauseInactiveTabs = true,
+    ),
+    BATTERY_SAVER(
+        label = "Battery Saver",
+        summary = "Max 2 cached tabs, strict background timer pause & low memory mode",
+        maxCachedTabs = 2,
+        pauseInactiveTabs = true,
+    ),
+    PERFORMANCE_MAX(
+        label = "High Speed",
+        summary = "Keeps up to 6 tabs warm in memory for instant tab switching",
+        maxCachedTabs = 6,
+        pauseInactiveTabs = false,
+    ),
+}
+
 enum class VaultEntryType(val label: String) {
     NOTE("Private Note"),
     CREDENTIAL("Password / Login"),
@@ -208,6 +234,55 @@ sealed class TorProxyState {
     data class UnsupportedApi(val reason: String) : TorProxyState()
 }
 
+enum class TorAppProvider(
+    val displayName: String,
+    val packageName: String,
+    val supportsSilentStartBroadcast: Boolean,
+) {
+    ORBOT(
+        displayName = "Orbot",
+        packageName = "org.torproject.android",
+        supportsSilentStartBroadcast = true,
+    ),
+    INVIZIBLE_PRO_GP(
+        displayName = "InviZible Pro",
+        packageName = "pan.alexander.tordnscrypt.gp",
+        supportsSilentStartBroadcast = false,
+    ),
+    INVIZIBLE_PRO_STABLE(
+        displayName = "InviZible Pro",
+        packageName = "pan.alexander.tordnscrypt.stable",
+        supportsSilentStartBroadcast = false,
+    ),
+    TOR_BROWSER(
+        displayName = "Tor Browser",
+        packageName = "org.torproject.torbrowser",
+        supportsSilentStartBroadcast = false,
+    ),
+}
+
+enum class TorOnboardingStep {
+    IDLE,
+    CHECKING,
+    CONNECTING_VPN,
+    STARTING_TOR_DAEMON,
+    AWAITING_TOR_APP_START,
+    TOR_APP_NOT_INSTALLED,
+    READY,
+}
+
+data class TorVpnOnboardingState(
+    val isSheetVisible: Boolean = false,
+    val step: TorOnboardingStep = TorOnboardingStep.IDLE,
+    val installedProvider: TorAppProvider? = null,
+    val discoveredEndpoint: String? = null,
+    val discoveredLatencyMs: Long? = null,
+    val statusDetail: String = "",
+    val pendingOnionUrl: String? = null,
+    val autoStartAttemptCount: Int = 0,
+    val vpnNeedsConsent: Boolean = false,
+)
+
 data class SecurityConfig(
     val browserMode: BrowserMode = BrowserMode.SURFACE,
     val noScriptEnabled: Boolean = false,
@@ -243,6 +318,10 @@ data class SecurityConfig(
     val biometricAppLockEnabled: Boolean = true,
     val aiAssistantEnabled: Boolean = true,
     val vpnProfile: VpnServerProfile = VpnServerProfile.CLOUDFLARE_WARP,
+    val torVpnOnboardingCompleted: Boolean = false,
+    val autoConnectVpnInTorMode: Boolean = true,
+    val autoDiscoverTorPort: Boolean = true,
+    val batteryProfile: BatteryPerformanceProfile = BatteryPerformanceProfile.BALANCED,
 ) {
     val torEndpoint: String
         get() = "${torProxyProtocol.scheme}://$torProxyHost:$torProxyPort"
@@ -264,6 +343,7 @@ data class BrowserTab(
     val lastError: String? = null,
     val fingerprintSeed: String = UUID.randomUUID().toString().take(8).uppercase(),
     val userAgentLabel: String = "Hardened Mobile",
+    val isDesktopMode: Boolean = false,
 ) {
     val isStartPage: Boolean
         get() = url == ABOUT_START_URL

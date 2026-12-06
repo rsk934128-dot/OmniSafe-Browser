@@ -3,10 +3,12 @@ package com.example.ui
 import android.Manifest
 import android.app.Application
 import android.app.DownloadManager
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.net.VpnService
 import android.os.Build
 import android.os.Environment
 import android.view.View
@@ -24,6 +26,7 @@ import com.example.browser.AgentStepDecision
 import com.example.browser.AgentStepRecord
 import com.example.browser.AutonomousAgentEngine
 import com.example.browser.BackgroundCapableWebView
+import com.example.browser.BatteryOptimizationPolicy
 import com.example.browser.BrowserAgentObservation
 import com.example.browser.DetectedTradeButton
 import com.example.browser.DownloadFileHelper
@@ -40,7 +43,9 @@ import com.example.browser.SessionGuardStats
 import com.example.browser.SessionMonitorSyncService
 import com.example.browser.SessionMonitorSyncStatus
 import com.example.browser.TorCircuitService
+import com.example.browser.TorOnboardingPolicy
 import com.example.browser.TorProxyController
+import com.example.browser.DiscoveredTorEndpoint
 import com.example.browser.TrackerAndUrlEngine
 import com.example.browser.TradeDecision
 import com.example.browser.TradeDomSnapshot
@@ -55,6 +60,7 @@ import com.example.browser.WebViewEventCallbacks
 import com.example.browser.WebViewPool
 import com.example.browser.WebsiteLogoCache
 import com.example.data.ABOUT_START_URL
+import com.example.data.BatteryPerformanceProfile
 import com.example.data.BookmarkEntity
 import com.example.data.BridgeTransport
 import com.example.data.BrowserLibraryRepository
@@ -74,8 +80,11 @@ import com.example.data.ProxyProtocol
 import com.example.data.SearchEngine
 import com.example.data.SecurityConfig
 import com.example.data.SessionRoundLogEntity
+import com.example.data.TorAppProvider
 import com.example.data.TorCircuitDiagnostic
+import com.example.data.TorOnboardingStep
 import com.example.data.TorProxyState
+import com.example.data.TorVpnOnboardingState
 import com.example.data.VaultEntryEntity
 import com.example.data.VaultEntryType
 import com.example.data.VpnServerProfile
@@ -84,6 +93,11 @@ import com.example.data.repository.DecryptedSearchHistoryItem
 import com.example.data.repository.EncryptedSearchHistoryRepository
 import com.example.data.repository.GeminiShieldRepository
 import com.example.data.repository.SessionMonitorFirestoreRepository
+import com.example.gaming.AviatorServerState
+import com.example.gaming.AviatorWebAssistEngine
+import com.example.gaming.AviatorWebAssistUiState
+import com.example.gaming.AviatorWebDomSnapshot
+import com.example.gaming.LocalAviatorServer
 import com.example.security.VaultCryptoManager
 import com.example.ui.screens.AppLockPolicy
 import com.google.firebase.Firebase
@@ -176,6 +190,8 @@ data class BrowserUiState(
     val isAppLockConfigLoaded: Boolean = false,
     val tradePilot: TradePilotUiState = TradePilotUiState(),
     val autoAgent: AutoAgentUiState = AutoAgentUiState(),
+    val aviatorAssist: AviatorWebAssistUiState = AviatorWebAssistUiState(),
+    val torVpnOnboarding: TorVpnOnboardingState = TorVpnOnboardingState(),
 ) {
     val activeTab: BrowserTab
         get() = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
@@ -195,6 +211,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private var tradeAutoPilotJob: Job? = null
     private var pendingOutcomeJob: Job? = null
     private var autonomousAgentJob: Job? = null
+    private var aviatorAssistJob: Job? = null
+    private var torOnboardingJob: Job? = null
+    private var awaitingExternalTorResume: Boolean = false
     private var lastDetectedTradeButtons: List<DetectedTradeButton> = emptyList()
     private var lastTradeExecuteRequested: Boolean = false
 
@@ -237,6 +256,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     val isMediaPlaybackActive: StateFlow<Boolean> = LiveSessionRuntime.isMediaPlaybackActive
     val activeMediaTitle: StateFlow<String> = LiveSessionRuntime.activeMediaTitle
     val vpnTunnelStatus: StateFlow<VpnTunnelStatus> = VpnTunnelRuntime.status
+    val aviatorServerState: StateFlow<AviatorServerState> = LocalAviatorServer.state
 
     val sessionGuardStats: StateFlow<SessionGuardStats> = combine(
         sessionRoundLogs,
@@ -504,22 +524,87 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (config.browserMode == BrowserMode.TOR_ONION) {
             _uiState.update { it.copy(torProxyState = TorProxyState.Checking) }
         }
-        val result = TorProxyController.applyProxyMode(
+        var result = TorProxyController.applyProxyMode(
             mode = config.browserMode,
             host = config.torProxyHost,
             port = config.torProxyPort,
             protocol = config.torProxyProtocol,
         )
+        if (config.browserMode == BrowserMode.TOR_ONION &&
+            result is TorProxyState.Unreachable &&
+            config.autoDiscoverTorPort
+        ) {
+            val discovered = TorProxyController.autoDiscoverLocalTorProxy(
+                preferredHost = config.torProxyHost,
+                preferredPort = config.torProxyPort,
+                preferredProtocol = config.torProxyProtocol,
+            )
+            if (discovered != null) {
+                if (discovered.changedFromPreferred) {
+                    prefsRepo.updateTorProxy(discovered.host, discovered.port, discovered.protocol)
+                    result = TorProxyController.applyProxyMode(
+                        mode = BrowserMode.TOR_ONION,
+                        host = discovered.host,
+                        port = discovered.port,
+                        protocol = discovered.protocol,
+                    )
+                    _uiState.update {
+                        it.copy(
+                            statusBannerMessage = "Auto-detected Tor proxy on ${discovered.host}:${discovered.port} (${discovered.protocol.label}).",
+                        )
+                    }
+                } else {
+                    result = TorProxyState.Connected(discovered.endpoint, discovered.latencyMs)
+                }
+            }
+        }
         _uiState.update { it.copy(torProxyState = result) }
+        if (config.browserMode == BrowserMode.TOR_ONION && result is TorProxyState.Connected) {
+            reloadWaitingOnionTabIfNeeded()
+        }
     }
 
     fun switchBrowserMode(targetMode: BrowserMode) {
         viewModelScope.launch {
             prefsRepo.setBrowserMode(targetMode)
             val currentTab = _uiState.value.activeTab
-            updateTab(currentTab.id) { it.copy(mode = targetMode, lastError = null) }
-            if (targetMode == BrowserMode.TOR_ONION && !_uiState.value.securityConfig.disclaimerAccepted) {
-                _uiState.update { it.copy(showDisclaimerDialog = true) }
+            val profile = PrivacyScripts.profileForSeed(
+                seed = currentTab.fingerprintSeed,
+                mode = targetMode,
+                isDesktopMode = currentTab.isDesktopMode,
+            )
+            updateTab(currentTab.id) {
+                it.copy(
+                    mode = targetMode,
+                    userAgentLabel = profile.label,
+                    lastError = null,
+                )
+            }
+            val cfg = _uiState.value.securityConfig
+            if (targetMode == BrowserMode.TOR_ONION) {
+                if (!cfg.disclaimerAccepted) {
+                    _uiState.update { it.copy(showDisclaimerDialog = true) }
+                    return@launch
+                }
+                if (cfg.autoConnectVpnInTorMode &&
+                    VpnTunnelRuntime.status.value is VpnTunnelStatus.Disconnected &&
+                    VpnService.prepare(getApplication()) == null
+                ) {
+                    OnionShieldVpnService.startTunnel(getApplication(), cfg.vpnProfile)
+                }
+                val discovered = TorProxyController.autoDiscoverLocalTorProxy(
+                    preferredHost = cfg.torProxyHost,
+                    preferredPort = cfg.torProxyPort,
+                    preferredProtocol = cfg.torProxyProtocol,
+                )
+                if (discovered == null) {
+                    openTorVpnOnboarding(pendingOnionUrl = null, autoStart = true)
+                } else {
+                    if (discovered.changedFromPreferred) {
+                        prefsRepo.updateTorProxy(discovered.host, discovered.port, discovered.protocol)
+                    }
+                    applyProxyForMode(cfg.copy(browserMode = BrowserMode.TOR_ONION))
+                }
             }
         }
     }
@@ -528,12 +613,37 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             val cfg = _uiState.value.securityConfig
             _uiState.update { it.copy(torProxyState = TorProxyState.Checking) }
-            val result = TorProxyController.checkProxyReachability(
-                host = cfg.torProxyHost,
-                port = cfg.torProxyPort,
-                protocol = cfg.torProxyProtocol,
-            )
+            val discovered = if (cfg.autoDiscoverTorPort) {
+                TorProxyController.autoDiscoverLocalTorProxy(
+                    preferredHost = cfg.torProxyHost,
+                    preferredPort = cfg.torProxyPort,
+                    preferredProtocol = cfg.torProxyProtocol,
+                )
+            } else {
+                null
+            }
+            val result = if (discovered != null) {
+                if (discovered.changedFromPreferred) {
+                    prefsRepo.updateTorProxy(discovered.host, discovered.port, discovered.protocol)
+                    TorProxyController.applyProxyMode(
+                        mode = cfg.browserMode,
+                        host = discovered.host,
+                        port = discovered.port,
+                        protocol = discovered.protocol,
+                    )
+                }
+                TorProxyState.Connected(discovered.endpoint, discovered.latencyMs)
+            } else {
+                TorProxyController.checkProxyReachability(
+                    host = cfg.torProxyHost,
+                    port = cfg.torProxyPort,
+                    protocol = cfg.torProxyProtocol,
+                )
+            }
             _uiState.update { it.copy(torProxyState = result) }
+            if (result is TorProxyState.Connected) {
+                reloadWaitingOnionTabIfNeeded()
+            }
         }
     }
 
@@ -627,6 +737,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
         }
 
+        val effectiveMode = if (isOnion) BrowserMode.TOR_ONION else cfg.browserMode
         updateTab(targetTabId) { tab ->
             tab.copy(
                 url = resolved,
@@ -634,7 +745,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 isOnionAddress = isOnion,
                 isHttpsSecure = resolved.startsWith("https://", ignoreCase = true) || isOnion,
                 lastError = null,
-                mode = if (isOnion) BrowserMode.TOR_ONION else cfg.browserMode,
+                mode = effectiveMode,
             )
         }
         _uiState.update {
@@ -655,7 +766,43 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
             val tab = _uiState.value.tabs.firstOrNull { it.id == targetTabId } ?: _uiState.value.activeTab
-            webViewPool.loadUrlForTab(tab.id, tab.fingerprintSeed, cfg, resolved)
+            if (isOnion && _uiState.value.torProxyState !is TorProxyState.Connected) {
+                viewModelScope.launch {
+                    val discovered = TorProxyController.autoDiscoverLocalTorProxy(
+                        preferredHost = cfg.torProxyHost,
+                        preferredPort = cfg.torProxyPort,
+                        preferredProtocol = cfg.torProxyProtocol,
+                    )
+                    if (discovered != null) {
+                        if (discovered.changedFromPreferred) {
+                            prefsRepo.updateTorProxy(discovered.host, discovered.port, discovered.protocol)
+                        }
+                        val torConfig = cfg.copy(
+                            browserMode = BrowserMode.TOR_ONION,
+                            torProxyHost = discovered.host,
+                            torProxyPort = discovered.port,
+                            torProxyProtocol = discovered.protocol,
+                        )
+                        applyProxyForMode(torConfig)
+                        if (torConfig.autoConnectVpnInTorMode &&
+                            VpnTunnelRuntime.status.value is VpnTunnelStatus.Disconnected &&
+                            VpnService.prepare(getApplication()) == null
+                        ) {
+                            OnionShieldVpnService.startTunnel(getApplication(), torConfig.vpnProfile)
+                        }
+                        webViewPool.loadUrlForTab(tab.id, tab.fingerprintSeed, torConfig, resolved)
+                    } else {
+                        openTorVpnOnboarding(pendingOnionUrl = resolved, autoStart = true)
+                    }
+                }
+            } else {
+                webViewPool.loadUrlForTab(
+                    tab.id,
+                    tab.fingerprintSeed,
+                    if (isOnion) cfg.copy(browserMode = BrowserMode.TOR_ONION) else cfg,
+                    resolved,
+                )
+            }
         }
     }
 
@@ -731,11 +878,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         if (initialUrl != ABOUT_START_URL) {
             openUrlOrSearch(initialUrl, newTab.id)
+        } else {
+            webViewPool.setActiveTab(newTab.id, _uiState.value.securityConfig.batteryProfile)
         }
     }
 
     fun selectTab(tabId: String) {
         val target = _uiState.value.tabs.firstOrNull { it.id == tabId } ?: return
+        webViewPool.setActiveTab(tabId, _uiState.value.securityConfig.batteryProfile)
         _uiState.update {
             it.copy(
                 activeTabId = tabId,
@@ -751,6 +901,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun closeTab(tabId: String) {
+        if (_uiState.value.activeTabId == tabId) {
+            stopAviatorWebAssist()
+        }
         exitFullscreenVideo()
         webViewPool.destroyTabWebView(tabId)
         _uiState.update { state ->
@@ -768,6 +921,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     fingerprintSeed = seed,
                     userAgentLabel = profile.label,
                 )
+                webViewPool.setActiveTab(fresh.id, state.securityConfig.batteryProfile)
                 state.copy(
                     tabs = listOf(fresh),
                     activeTabId = fresh.id,
@@ -775,6 +929,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 )
             } else {
                 val nextActive = if (state.activeTabId == tabId) remaining.last() else remaining.first { it.id == state.activeTabId }
+                webViewPool.setActiveTab(nextActive.id, state.securityConfig.batteryProfile)
                 state.copy(
                     tabs = remaining,
                     activeTabId = nextActive.id,
@@ -828,6 +983,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun goHome() {
+        stopAviatorWebAssist()
         exitFullscreenVideo()
         val tab = _uiState.value.activeTab
         updateTab(tab.id) {
@@ -855,6 +1011,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         tradeAutoPilotJob = null
         pendingOutcomeJob?.cancel()
         pendingOutcomeJob = null
+        stopAviatorWebAssist()
         dismissPopupWebView()
         webViewPool.shredAllSessions()
         LiveSessionRuntime.clearMediaSession()
@@ -983,7 +1140,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun regenerateFingerprintSeed() {
         val seed = UUID.randomUUID().toString().take(8).uppercase()
         val tab = _uiState.value.activeTab
-        val profile = PrivacyScripts.profileForSeed(seed, tab.mode)
+        val profile = PrivacyScripts.profileForSeed(seed, tab.mode, isDesktopMode = tab.isDesktopMode)
         if (tab.mode == BrowserMode.SURFACE) {
             persistentSurfaceSeed = seed
             viewModelScope.launch {
@@ -997,6 +1154,66 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         webViewPool.updateSecurityConfig(_uiState.value.securityConfig)
         _uiState.update {
             it.copy(statusBannerMessage = "Fingerprint rotated: Seed $seed (${profile.label})")
+        }
+    }
+
+    fun toggleDesktopModeForActiveTab() {
+        val tab = _uiState.value.activeTab
+        setDesktopModeForTab(tab.id, !tab.isDesktopMode)
+    }
+
+    fun setDesktopModeForTab(tabId: String, enabled: Boolean) {
+        val tab = _uiState.value.tabs.firstOrNull { it.id == tabId } ?: return
+        val cfg = _uiState.value.securityConfig
+        val profile = PrivacyScripts.profileForSeed(
+            seed = tab.fingerprintSeed,
+            mode = tab.mode,
+            isDesktopMode = enabled,
+        )
+        val desktopReloadUrl = if (enabled && !tab.isStartPage) {
+            PrivacyScripts.resolveDesktopReloadUrl(tab.url)
+        } else {
+            null
+        }
+        val effectiveUrl = desktopReloadUrl ?: tab.url
+
+        updateTab(tabId) {
+            it.copy(
+                isDesktopMode = enabled,
+                userAgentLabel = profile.label,
+                url = effectiveUrl,
+                lastError = null,
+            )
+        }
+        if (desktopReloadUrl != null && _uiState.value.activeTabId == tabId && !_uiState.value.isOmniboxFocused) {
+            _uiState.update { it.copy(omniboxInput = desktopReloadUrl) }
+        }
+
+        webViewPool.setTabDesktopMode(
+            tabId = tabId,
+            enabled = enabled,
+            seed = tab.fingerprintSeed,
+            config = cfg,
+            urlOverride = effectiveUrl.takeUnless { tab.isStartPage },
+        )
+
+        if (!tab.isStartPage) {
+            val wv = webViewPool.getWebView(tabId)
+            if (desktopReloadUrl != null || wv == null) {
+                webViewPool.loadUrlForTab(tabId, tab.fingerprintSeed, cfg, effectiveUrl)
+            } else {
+                wv.reload()
+            }
+        }
+
+        _uiState.update {
+            it.copy(
+                statusBannerMessage = if (enabled) {
+                    "Desktop Mode ON (${profile.label})"
+                } else {
+                    "Mobile Mode restored (${profile.label})"
+                },
+            )
         }
     }
 
@@ -1843,8 +2060,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun acceptDisclaimer() = viewModelScope.launch {
+        val shouldShowOnboarding = !_uiState.value.securityConfig.torVpnOnboardingCompleted
         prefsRepo.acceptDisclaimer()
         _uiState.update { it.copy(showDisclaimerDialog = false) }
+        if (shouldShowOnboarding) {
+            openTorVpnOnboarding(pendingOnionUrl = null, autoStart = false)
+        }
     }
 
     fun openDisclaimer() {
@@ -1984,40 +2205,478 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun setBatteryPerformanceProfile(profile: BatteryPerformanceProfile) = viewModelScope.launch {
+        prefsRepo.setBatteryPerformanceProfile(profile)
+        webViewPool.setActiveTab(_uiState.value.activeTabId, profile)
+        _uiState.update {
+            it.copy(statusBannerMessage = "${profile.label} mode active — ${profile.summary}")
+        }
+    }
+
+    fun onMemoryTrim(level: Int) {
+        val trimMaxKeep = when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> 1
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ->
+                _uiState.value.securityConfig.batteryProfile.maxCachedTabs.coerceAtMost(2)
+            else -> return
+        }
+        webViewPool.trimIdleTabs(
+            keepTabId = _uiState.value.activeTabId,
+            maxKeep = trimMaxKeep,
+        )
+    }
+
+    fun startLocalAviatorServer(): AviatorServerState {
+        val st = LocalAviatorServer.startServer()
+        _uiState.update {
+            it.copy(statusBannerMessage = "Local Gaming Server ON (${st.endpointUrl})")
+        }
+        return st
+    }
+
+    fun stopLocalAviatorServer() {
+        val activeUrl = _uiState.value.activeTab.url
+        val wasViewingServer = LocalAviatorServer.isServerUrl(activeUrl)
+        LocalAviatorServer.stopServer()
+        if (wasViewingServer) {
+            openUrlOrSearch(ABOUT_START_URL, _uiState.value.activeTabId)
+        }
+        _uiState.update {
+            it.copy(statusBannerMessage = "Local Gaming Server & Game turned OFF.")
+        }
+    }
+
+    fun setLocalAviatorGameEnabled(enabled: Boolean) {
+        LocalAviatorServer.setGameEnabled(enabled)
+        _uiState.update {
+            it.copy(
+                statusBannerMessage = if (enabled) {
+                    "Aviator Game ON — Wave & DC controller active."
+                } else {
+                    "Aviator Game turned OFF."
+                },
+            )
+        }
+    }
+
+    fun placeLocalAviatorBet(amount: Double, autoCashOutX: Float, waveAuto: Boolean) {
+        LocalAviatorServer.placeBet(amount, autoCashOutX, waveAuto)
+    }
+
+    fun cashOutLocalAviator() {
+        LocalAviatorServer.cashOutNow()
+    }
+
+    fun updateLocalAviatorConfig(autoCashOutX: Float, waveAuto: Boolean) {
+        LocalAviatorServer.updateSettings(autoCashOutX, waveAuto)
+    }
+
+    fun resetLocalAviatorBalance() {
+        LocalAviatorServer.resetDemoBalance()
+    }
+
+    fun openLocalAviatorInBrowserTab() {
+        val st = LocalAviatorServer.startServer()
+        val currentTab = _uiState.value.activeTab
+        if (currentTab.isStartPage || LocalAviatorServer.isServerUrl(currentTab.url)) {
+            openUrlOrSearch(st.endpointUrl, currentTab.id)
+        } else {
+            createNewTab(mode = _uiState.value.securityConfig.browserMode, initialUrl = st.endpointUrl)
+        }
+    }
+
     fun onAppBackgrounded() {
         val cfg = _uiState.value.securityConfig
         if (cfg.browserMode == BrowserMode.SURFACE) {
-            webViewPool.flushCookies()
-        }
-        val hasOpenWebTab = _uiState.value.tabs.any { !it.isStartPage }
-        val hasMediaHostTab = _uiState.value.tabs.any { tab ->
-            val host = TrackerAndUrlEngine.normalizeHost(tab.url).orEmpty()
-            host == "youtube.com" ||
-                host.endsWith(".youtube.com") ||
-                host == "youtu.be" ||
-                host == "vimeo.com" ||
-                host == "twitch.tv" ||
-                host == "soundcloud.com"
+            webViewPool.flushCookies(immediate = true)
         }
         val mediaPlaying = LiveSessionRuntime.isMediaPlaybackActive.value
-
-        if (cfg.backgroundMediaPlaybackEnabled && (mediaPlaying || hasOpenWebTab)) {
-            if (!LiveSessionRuntime.isForegroundServiceRunning.value &&
-                (mediaPlaying || hasMediaHostTab || cfg.backgroundLiveServiceEnabled)
-            ) {
+        val keepAlive = BatteryOptimizationPolicy.shouldKeepBackgroundWebAlive(
+            isMediaPlaying = mediaPlaying && cfg.backgroundMediaPlaybackEnabled,
+            backgroundLiveServiceEnabled = cfg.backgroundLiveServiceEnabled,
+        )
+        if (keepAlive) {
+            if (!LiveSessionRuntime.isForegroundServiceRunning.value && hasNotificationPermission()) {
                 runCatching { LiveMonitorForegroundService.start(getApplication()) }
             }
             webViewPool.onAppBackgrounded(keepMediaAlive = true)
-        } else if (cfg.backgroundLiveServiceEnabled &&
-            !LiveSessionRuntime.isForegroundServiceRunning.value &&
-            hasNotificationPermission()
-        ) {
-            runCatching { LiveMonitorForegroundService.start(getApplication()) }
+        } else {
+            webViewPool.onAppBackgrounded(keepMediaAlive = false)
         }
     }
 
     fun onAppForegrounded() {
         webViewPool.onAppForegrounded()
+        val state = _uiState.value
+        val shouldReprobeTor = awaitingExternalTorResume ||
+            (state.torVpnOnboarding.isSheetVisible && state.torVpnOnboarding.step != TorOnboardingStep.READY) ||
+            (state.securityConfig.browserMode == BrowserMode.TOR_ONION && state.torProxyState is TorProxyState.Unreachable)
+        if (shouldReprobeTor) {
+            reprobeTorAfterForegroundReturn()
+        }
+    }
+
+    fun openTorVpnOnboarding(
+        pendingOnionUrl: String? = null,
+        autoStart: Boolean = false,
+    ) {
+        val app = getApplication<Application>()
+        val installed = TorProxyController.detectInstalledTorProvider(app)
+        val vpnNeedsConsent = VpnTunnelRuntime.status.value !is VpnTunnelStatus.Connected &&
+            VpnService.prepare(app) != null
+        _uiState.update {
+            it.copy(
+                torVpnOnboarding = TorVpnOnboardingState(
+                    isSheetVisible = true,
+                    step = TorOnboardingStep.CHECKING,
+                    installedProvider = installed,
+                    pendingOnionUrl = pendingOnionUrl ?: it.torVpnOnboarding.pendingOnionUrl,
+                    vpnNeedsConsent = vpnNeedsConsent,
+                    statusDetail = "Checking Encrypted VPN & local Tor ports…",
+                ),
+            )
+        }
+        if (autoStart) {
+            startAutomaticTorVpnSetup(vpnConsentGrantedNow = false)
+        } else {
+            refreshTorVpnOnboardingStatus()
+        }
+    }
+
+    private fun refreshTorVpnOnboardingStatus() {
+        torOnboardingJob?.cancel()
+        torOnboardingJob = viewModelScope.launch {
+            val app = getApplication<Application>()
+            val cfg = _uiState.value.securityConfig
+            val installed = TorProxyController.detectInstalledTorProvider(app)
+            val discovered = TorProxyController.autoDiscoverLocalTorProxy(
+                preferredHost = cfg.torProxyHost,
+                preferredPort = cfg.torProxyPort,
+                preferredProtocol = cfg.torProxyProtocol,
+            )
+            val vpnNeedsConsent = VpnTunnelRuntime.status.value !is VpnTunnelStatus.Connected &&
+                VpnService.prepare(app) != null
+            if (discovered != null) {
+                completeTorVpnOnboardingWithEndpoint(discovered)
+            } else {
+                val nextStep = TorOnboardingPolicy.resolveStepAfterDiscovery(
+                    discovered = null,
+                    installedProvider = installed,
+                    silentPollExhausted = true,
+                )
+                val detail = when (nextStep) {
+                    TorOnboardingStep.TOR_APP_NOT_INSTALLED ->
+                        "No Tor daemon app installed. Install Orbot for .onion, or enable Encrypted VPN for Surface Web."
+                    TorOnboardingStep.AWAITING_TOR_APP_START ->
+                        "${installed?.displayName ?: "Tor app"} is installed. Tap Auto-Connect to wake Tor & start VPN."
+                    else -> "Ready to configure Tor & Encrypted VPN."
+                }
+                _uiState.update { state ->
+                    state.copy(
+                        torVpnOnboarding = state.torVpnOnboarding.copy(
+                            step = if (vpnNeedsConsent || VpnTunnelRuntime.status.value is VpnTunnelStatus.Disconnected) {
+                                TorOnboardingStep.IDLE
+                            } else {
+                                nextStep
+                            },
+                            installedProvider = installed,
+                            vpnNeedsConsent = vpnNeedsConsent,
+                            statusDetail = detail,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun startAutomaticTorVpnSetup(vpnConsentGrantedNow: Boolean = false) {
+        torOnboardingJob?.cancel()
+        torOnboardingJob = viewModelScope.launch {
+            val app = getApplication<Application>()
+            val cfg = _uiState.value.securityConfig
+            val installed = TorProxyController.detectInstalledTorProvider(app)
+
+            // Step 1: Start Encrypted DoH VPN if consent is already granted (or just granted)
+            val currentVpn = VpnTunnelRuntime.status.value
+            if (currentVpn !is VpnTunnelStatus.Connected && currentVpn !is VpnTunnelStatus.Connecting) {
+                val prepareIntent = runCatching { VpnService.prepare(app) }.getOrNull()
+                if (vpnConsentGrantedNow || prepareIntent == null) {
+                    _uiState.update { state ->
+                        state.copy(
+                            torVpnOnboarding = state.torVpnOnboarding.copy(
+                                step = TorOnboardingStep.CONNECTING_VPN,
+                                installedProvider = installed,
+                                vpnNeedsConsent = false,
+                                statusDetail = "Starting Encrypted DoH VPN (${cfg.vpnProfile.badge})…",
+                            ),
+                        )
+                    }
+                    OnionShieldVpnService.startTunnel(app, cfg.vpnProfile)
+                    delay(350)
+                }
+            }
+
+            // Step 2: Auto-discover any running local Tor socket (9050, 8118, 9150)
+            _uiState.update { state ->
+                state.copy(
+                    torVpnOnboarding = state.torVpnOnboarding.copy(
+                        step = TorOnboardingStep.CHECKING,
+                        installedProvider = installed,
+                        statusDetail = "Probing local Tor ports (9050, 8118, 9150)…",
+                    ),
+                )
+            }
+            val immediate = TorProxyController.autoDiscoverLocalTorProxy(
+                preferredHost = cfg.torProxyHost,
+                preferredPort = cfg.torProxyPort,
+                preferredProtocol = cfg.torProxyProtocol,
+            )
+            if (immediate != null) {
+                completeTorVpnOnboardingWithEndpoint(immediate)
+                return@launch
+            }
+
+            // Step 3: Try silent background Tor daemon start + polling if provider supports it
+            if (installed == null) {
+                awaitingExternalTorResume = true
+                _uiState.update { state ->
+                    state.copy(
+                        torVpnOnboarding = state.torVpnOnboarding.copy(
+                            step = TorOnboardingStep.TOR_APP_NOT_INSTALLED,
+                            installedProvider = null,
+                            statusDetail = "Orbot / Tor daemon not found. Install Orbot once for .onion sites, or continue with Encrypted VPN.",
+                        ),
+                    )
+                }
+                return@launch
+            }
+
+            if (installed.supportsSilentStartBroadcast) {
+                TorProxyController.sendSilentTorStartBroadcast(app, installed)
+                for (attempt in 1..8) {
+                    _uiState.update { state ->
+                        state.copy(
+                            torVpnOnboarding = state.torVpnOnboarding.copy(
+                                step = TorOnboardingStep.STARTING_TOR_DAEMON,
+                                installedProvider = installed,
+                                autoStartAttemptCount = attempt,
+                                statusDetail = "Waking ${installed.displayName} in background & checking Tor socket ($attempt/8)…",
+                            ),
+                        )
+                    }
+                    delay(900)
+                    val polled = TorProxyController.autoDiscoverLocalTorProxy(
+                        preferredHost = cfg.torProxyHost,
+                        preferredPort = cfg.torProxyPort,
+                        preferredProtocol = cfg.torProxyProtocol,
+                    )
+                    if (polled != null) {
+                        completeTorVpnOnboardingWithEndpoint(polled)
+                        return@launch
+                    }
+                }
+            }
+
+            // Fallback: prompt user to open installed Tor app once; auto-resume on foreground return
+            awaitingExternalTorResume = true
+            _uiState.update { state ->
+                state.copy(
+                    torVpnOnboarding = state.torVpnOnboarding.copy(
+                        step = TorOnboardingStep.AWAITING_TOR_APP_START,
+                        installedProvider = installed,
+                        statusDetail = "Open ${installed.displayName} and tap Start once — OnionShield will auto-connect as soon as you return.",
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun reprobeTorAfterForegroundReturn() {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val cfg = _uiState.value.securityConfig
+            val installed = TorProxyController.detectInstalledTorProvider(app)
+            val discovered = TorProxyController.autoDiscoverLocalTorProxy(
+                preferredHost = cfg.torProxyHost,
+                preferredPort = cfg.torProxyPort,
+                preferredProtocol = cfg.torProxyProtocol,
+            )
+            if (discovered != null) {
+                completeTorVpnOnboardingWithEndpoint(discovered)
+            } else if (_uiState.value.torVpnOnboarding.isSheetVisible) {
+                _uiState.update { state ->
+                    state.copy(
+                        torVpnOnboarding = state.torVpnOnboarding.copy(
+                            installedProvider = installed,
+                            step = TorOnboardingPolicy.resolveStepAfterDiscovery(
+                                discovered = null,
+                                installedProvider = installed,
+                                silentPollExhausted = true,
+                            ),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun completeTorVpnOnboardingWithEndpoint(discovered: DiscoveredTorEndpoint) {
+        awaitingExternalTorResume = false
+        val cfg = _uiState.value.securityConfig
+        if (discovered.changedFromPreferred) {
+            prefsRepo.updateTorProxy(discovered.host, discovered.port, discovered.protocol)
+        }
+        prefsRepo.setBrowserMode(BrowserMode.TOR_ONION)
+        prefsRepo.setTorVpnOnboardingCompleted(true)
+
+        val torCfg = cfg.copy(
+            browserMode = BrowserMode.TOR_ONION,
+            torProxyHost = discovered.host,
+            torProxyPort = discovered.port,
+            torProxyProtocol = discovered.protocol,
+            torVpnOnboardingCompleted = true,
+        )
+        val proxyState = TorProxyController.applyProxyMode(
+            mode = BrowserMode.TOR_ONION,
+            host = discovered.host,
+            port = discovered.port,
+            protocol = discovered.protocol,
+        )
+        val activeTab = _uiState.value.activeTab
+        val profile = PrivacyScripts.profileForSeed(
+            seed = activeTab.fingerprintSeed,
+            mode = BrowserMode.TOR_ONION,
+            isDesktopMode = activeTab.isDesktopMode,
+        )
+        updateTab(activeTab.id) {
+            it.copy(
+                mode = BrowserMode.TOR_ONION,
+                userAgentLabel = profile.label,
+                lastError = null,
+            )
+        }
+
+        val pendingUrl = _uiState.value.torVpnOnboarding.pendingOnionUrl
+        _uiState.update { state ->
+            state.copy(
+                torProxyState = proxyState,
+                torVpnOnboarding = state.torVpnOnboarding.copy(
+                    step = TorOnboardingStep.READY,
+                    discoveredEndpoint = discovered.endpoint,
+                    discoveredLatencyMs = discovered.latencyMs,
+                    statusDetail = "Connected to ${discovered.sourceLabel} (${discovered.latencyMs} ms).",
+                ),
+                statusBannerMessage = "Tor & VPN ready via ${discovered.endpoint} (${discovered.latencyMs} ms).",
+            )
+        }
+
+        if (!pendingUrl.isNullOrBlank()) {
+            _uiState.update { state ->
+                state.copy(
+                    torVpnOnboarding = state.torVpnOnboarding.copy(
+                        isSheetVisible = false,
+                        pendingOnionUrl = null,
+                    ),
+                )
+            }
+            webViewPool.loadUrlForTab(activeTab.id, activeTab.fingerprintSeed, torCfg, pendingUrl)
+        } else {
+            reloadWaitingOnionTabIfNeeded()
+        }
+    }
+
+    private fun reloadWaitingOnionTabIfNeeded() {
+        val state = _uiState.value
+        val active = state.activeTab
+        if (active.lastError != null && (active.isOnionAddress || active.mode == BrowserMode.TOR_ONION)) {
+            updateTab(active.id) { it.copy(lastError = null) }
+            webViewPool.getWebView(active.id)?.reload() ?: webViewPool.loadUrlForTab(
+                active.id,
+                active.fingerprintSeed,
+                state.securityConfig,
+                active.url,
+            )
+        }
+    }
+
+    fun launchInstalledTorAppFromOnboarding() {
+        awaitingExternalTorResume = true
+        val provider = _uiState.value.torVpnOnboarding.installedProvider
+        TorProxyController.openInstalledTorProvider(getApplication(), provider)
+    }
+
+    fun installOrbotFromOnboarding() {
+        awaitingExternalTorResume = true
+        TorProxyController.openInstallOrbotStore(getApplication())
+    }
+
+    fun finishOnboardingReady() {
+        val pendingUrl = _uiState.value.torVpnOnboarding.pendingOnionUrl
+        val activeTab = _uiState.value.activeTab
+        val cfg = _uiState.value.securityConfig
+        viewModelScope.launch {
+            prefsRepo.setTorVpnOnboardingCompleted(true)
+        }
+        _uiState.update { state ->
+            state.copy(
+                torVpnOnboarding = state.torVpnOnboarding.copy(
+                    isSheetVisible = false,
+                    pendingOnionUrl = null,
+                ),
+            )
+        }
+        if (!pendingUrl.isNullOrBlank()) {
+            openUrlOrSearch(pendingUrl, activeTab.id)
+        } else {
+            reloadWaitingOnionTabIfNeeded()
+        }
+    }
+
+    fun continueWithVpnOnlyFromOnboarding() = viewModelScope.launch {
+        torOnboardingJob?.cancel()
+        awaitingExternalTorResume = false
+        prefsRepo.setTorVpnOnboardingCompleted(true)
+        prefsRepo.setBrowserMode(BrowserMode.SURFACE)
+        val activeTab = _uiState.value.activeTab
+        updateTab(activeTab.id) {
+            it.copy(
+                mode = BrowserMode.SURFACE,
+                lastError = null,
+            )
+        }
+        _uiState.update { state ->
+            state.copy(
+                torVpnOnboarding = state.torVpnOnboarding.copy(
+                    isSheetVisible = false,
+                    pendingOnionUrl = null,
+                ),
+                statusBannerMessage = "Surface Mode & Encrypted VPN active.",
+            )
+        }
+    }
+
+    fun dismissTorVpnOnboarding(markCompleted: Boolean = true) {
+        torOnboardingJob?.cancel()
+        awaitingExternalTorResume = false
+        if (markCompleted) {
+            viewModelScope.launch { prefsRepo.setTorVpnOnboardingCompleted(true) }
+        }
+        _uiState.update { state ->
+            state.copy(
+                torVpnOnboarding = state.torVpnOnboarding.copy(
+                    isSheetVisible = false,
+                    pendingOnionUrl = null,
+                ),
+            )
+        }
+    }
+
+    fun setAutoConnectVpnInTorMode(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setAutoConnectVpnInTorMode(enabled)
+    }
+
+    fun setAutoDiscoverTorPort(enabled: Boolean) = viewModelScope.launch {
+        prefsRepo.setAutoDiscoverTorPort(enabled)
     }
 
     fun unlockApp() {
@@ -3652,12 +4311,295 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    // Web Aviator Assist (External Web Platforms)
+    fun toggleAviatorAssistPanel() {
+        _uiState.update { state ->
+            val next = !state.aviatorAssist.isPanelExpanded
+            state.copy(
+                aviatorAssist = state.aviatorAssist.copy(
+                    isPanelExpanded = next,
+                    isPinningTapSpot = if (next) state.aviatorAssist.isPinningTapSpot else false,
+                ),
+            )
+        }
+    }
+
+    fun closeAviatorAssistPanel() {
+        _uiState.update { state ->
+            state.copy(
+                aviatorAssist = state.aviatorAssist.copy(
+                    isPanelExpanded = false,
+                    isPinningTapSpot = false,
+                ),
+            )
+        }
+    }
+
+    fun setAviatorAssistTargetX(targetX: Float) {
+        val clamped = targetX.coerceIn(1.10f, 50.00f)
+        val rounded = (clamped * 100f).let { kotlin.math.round(it) / 100f }
+        _uiState.update { state ->
+            state.copy(
+                aviatorAssist = state.aviatorAssist.copy(
+                    targetCashOutX = rounded,
+                    statusMessage = "Target Cash Out set to ${"%.2f".format(rounded)}x.",
+                ),
+            )
+        }
+    }
+
+    fun setAviatorAssistAutoTap(enabled: Boolean) {
+        _uiState.update { state ->
+            state.copy(
+                aviatorAssist = state.aviatorAssist.copy(
+                    autoTapEnabled = enabled,
+                    statusMessage = if (enabled) {
+                        "Auto-Tap ON: will tap Cash Out at ${"%.2f".format(state.aviatorAssist.targetCashOutX)}x."
+                    } else {
+                        "Auto-Tap OFF (live multiplier monitor only)."
+                    },
+                ),
+            )
+        }
+    }
+
+    fun toggleAviatorPinCashOutSpot() {
+        _uiState.update { state ->
+            val nextPin = !state.aviatorAssist.isPinningTapSpot
+            state.copy(
+                aviatorAssist = state.aviatorAssist.copy(
+                    isPinningTapSpot = nextPin,
+                    statusMessage = if (nextPin) {
+                        "Tap directly on the game's Cash Out button to lock Auto-Tap spot."
+                    } else {
+                        "Spot pinning cancelled."
+                    },
+                ),
+            )
+        }
+    }
+
+    fun pinCustomAviatorCashOutSpot(normX: Float, normY: Float) {
+        val nx = normX.coerceIn(0.03f, 0.97f)
+        val ny = normY.coerceIn(0.05f, 0.97f)
+        _uiState.update { state ->
+            state.copy(
+                aviatorAssist = state.aviatorAssist.copy(
+                    pinnedCustomNormX = nx,
+                    pinnedCustomNormY = ny,
+                    isPinningTapSpot = false,
+                    statusMessage = "Cash Out spot pinned. Ready to Auto-Tap at ${"%.2f".format(state.aviatorAssist.targetCashOutX)}x.",
+                ),
+                statusBannerMessage = "Aviator Cash Out spot pinned.",
+            )
+        }
+    }
+
+    fun clearAviatorAssistTapIndicator() {
+        _uiState.update { state ->
+            state.copy(
+                aviatorAssist = state.aviatorAssist.copy(
+                    lastTapNormX = null,
+                    lastTapNormY = null,
+                ),
+            )
+        }
+    }
+
+    fun startAviatorWebAssist() {
+        val currentTab = _uiState.value.activeTab
+        if (currentTab.isStartPage) {
+            _uiState.update { state ->
+                state.copy(
+                    aviatorAssist = state.aviatorAssist.copy(
+                        isPanelExpanded = true,
+                        isMonitoring = false,
+                        statusMessage = "Open an external web game tab first, then tap Start Assist.",
+                    ),
+                )
+            }
+            return
+        }
+        aviatorAssistJob?.cancel()
+        _uiState.update { state ->
+            state.copy(
+                aviatorAssist = state.aviatorAssist.copy(
+                    isPanelExpanded = true,
+                    isMonitoring = true,
+                    isPinningTapSpot = false,
+                    triggeredThisRound = false,
+                    statusMessage = "Scanning live DOM multiplier & Cash Out button…",
+                ),
+            )
+        }
+        aviatorAssistJob = viewModelScope.launch {
+            var lastSampleTimeMs = 0L
+            var previousObserved: Float? = null
+            while (isActive) {
+                val snapState = _uiState.value
+                val tab = snapState.activeTab
+                if (tab.isStartPage) {
+                    stopAviatorWebAssist()
+                    break
+                }
+                val dom = scanAviatorWebDomSuspend(tab.id)
+                val nowMs = System.currentTimeMillis()
+                val newMult = dom.observedMultiplier
+                val dtSec = if (lastSampleTimeMs > 0L) {
+                    ((nowMs - lastSampleTimeMs).coerceAtLeast(100L)) / 1000f
+                } else {
+                    0.25f
+                }
+                val climbRate = if (newMult != null && previousObserved != null && newMult > previousObserved!!) {
+                    ((newMult - previousObserved!!) / dtSec).coerceIn(0f, 50f)
+                } else {
+                    0f
+                }
+                val resetRound = AviatorWebAssistEngine.shouldResetRoundTrigger(previousObserved, newMult)
+                if (newMult != null) {
+                    lastSampleTimeMs = nowMs
+                }
+                previousObserved = newMult
+
+                var justTapped = false
+                var tapNormPair: Pair<Float, Float>? = null
+                val curAssist = _uiState.value.aviatorAssist
+                val effectiveTriggered = if (resetRound) false else curAssist.triggeredThisRound
+
+                val nextCashLabel = dom.cashOutButton?.label ?: curAssist.detectedCashOutLabel
+                val nextCashX = dom.cashOutButton?.normX ?: curAssist.detectedCashOutNormX
+                val nextCashY = dom.cashOutButton?.normY ?: curAssist.detectedCashOutNormY
+                val candidateAssist = curAssist.copy(
+                    detectedCashOutLabel = nextCashLabel,
+                    detectedCashOutNormX = nextCashX,
+                    detectedCashOutNormY = nextCashY,
+                    triggeredThisRound = effectiveTriggered,
+                )
+
+                val shouldTrigger = candidateAssist.autoTapEnabled &&
+                    AviatorWebAssistEngine.evaluateTargetHit(
+                        observedMultiplier = newMult,
+                        targetCashOutX = candidateAssist.targetCashOutX,
+                        alreadyTriggeredThisRound = effectiveTriggered,
+                    )
+                if (shouldTrigger) {
+                    val targetPair = AviatorWebAssistEngine.resolveTapTarget(candidateAssist)
+                    if (targetPair != null) {
+                        val tapped = tapAviatorCashOutSuspend(tab.id, targetPair.first, targetPair.second)
+                        if (tapped) {
+                            justTapped = true
+                            tapNormPair = targetPair
+                        }
+                    }
+                }
+
+                _uiState.update { state ->
+                    val prev = state.aviatorAssist
+                    val newStatus = when {
+                        justTapped && newMult != null ->
+                            "Auto-Tapped Cash Out @ ${"%.2f".format(newMult)}x (target ${"%.2f".format(prev.targetCashOutX)}x)!"
+                        shouldTrigger && AviatorWebAssistEngine.resolveTapTarget(candidateAssist) == null ->
+                            "Target ${"%.2f".format(prev.targetCashOutX)}x reached! Tap Pin Spot on game button for Canvas auto-tap."
+                        resetRound ->
+                            "New round ready • Target ${"%.2f".format(prev.targetCashOutX)}x"
+                        newMult != null ->
+                            "Live ${"%.2f".format(newMult)}x • Target ${"%.2f".format(prev.targetCashOutX)}x"
+                        AviatorWebAssistEngine.resolveTapTarget(candidateAssist) == null ->
+                            "Waiting for multiplier & Cash Out button (use Pin Spot for Canvas games)."
+                        else ->
+                            "Monitoring live page • Waiting for round multiplier…"
+                    }
+                    state.copy(
+                        aviatorAssist = prev.copy(
+                            observedMultiplier = newMult,
+                            measuredClimbRatePerSec = climbRate,
+                            detectedCashOutLabel = dom.cashOutButton?.label ?: prev.detectedCashOutLabel,
+                            detectedCashOutNormX = dom.cashOutButton?.normX ?: prev.detectedCashOutNormX,
+                            detectedCashOutNormY = dom.cashOutButton?.normY ?: prev.detectedCashOutNormY,
+                            triggeredThisRound = if (justTapped) true else effectiveTriggered,
+                            lastTriggeredMultiplier = if (justTapped) newMult else prev.lastTriggeredMultiplier,
+                            lastTapNormX = tapNormPair?.first ?: prev.lastTapNormX,
+                            lastTapNormY = tapNormPair?.second ?: prev.lastTapNormY,
+                            triggerCountThisSession = if (justTapped) prev.triggerCountThisSession + 1 else prev.triggerCountThisSession,
+                            statusMessage = newStatus,
+                        ),
+                    )
+                }
+                delay(220L)
+            }
+        }
+    }
+
+    fun stopAviatorWebAssist() {
+        aviatorAssistJob?.cancel()
+        aviatorAssistJob = null
+        _uiState.update { state ->
+            state.copy(
+                aviatorAssist = state.aviatorAssist.copy(
+                    isMonitoring = false,
+                    isPinningTapSpot = false,
+                    triggeredThisRound = false,
+                    statusMessage = "Web Aviator Assist turned OFF.",
+                ),
+            )
+        }
+    }
+
+    fun triggerManualAviatorCashOutNow() {
+        val state = _uiState.value
+        val tab = state.activeTab
+        if (tab.isStartPage) return
+        val targetPair = AviatorWebAssistEngine.resolveTapTarget(state.aviatorAssist) ?: run {
+            _uiState.update {
+                it.copy(
+                    aviatorAssist = it.aviatorAssist.copy(
+                        statusMessage = "No Cash Out button detected yet — tap Pin Spot first.",
+                    ),
+                )
+            }
+            return
+        }
+        viewModelScope.launch {
+            val tapped = tapAviatorCashOutSuspend(tab.id, targetPair.first, targetPair.second)
+            _uiState.update { cur ->
+                cur.copy(
+                    aviatorAssist = cur.aviatorAssist.copy(
+                        lastTapNormX = if (tapped) targetPair.first else cur.aviatorAssist.lastTapNormX,
+                        lastTapNormY = if (tapped) targetPair.second else cur.aviatorAssist.lastTapNormY,
+                        triggerCountThisSession = if (tapped) cur.aviatorAssist.triggerCountThisSession + 1 else cur.aviatorAssist.triggerCountThisSession,
+                        statusMessage = if (tapped) {
+                            "Manual Cash Out tap dispatched!"
+                        } else {
+                            "Unable to dispatch tap on current tab."
+                        },
+                    ),
+                )
+            }
+        }
+    }
+
+    private suspend fun scanAviatorWebDomSuspend(tabId: String): AviatorWebDomSnapshot =
+        suspendCancellableCoroutine { cont ->
+            webViewPool.scanAviatorWebDom(tabId) { snap ->
+                if (cont.isActive) cont.resume(snap)
+            }
+        }
+
+    private suspend fun tapAviatorCashOutSuspend(tabId: String, normX: Float, normY: Float): Boolean =
+        suspendCancellableCoroutine { cont ->
+            webViewPool.tapAviatorCashOut(tabId, normX, normY) { ok ->
+                if (cont.isActive) cont.resume(ok)
+            }
+        }
+
     override fun onCleared() {
         tradeAutoPilotJob?.cancel()
         pendingOutcomeJob?.cancel()
         autonomousAgentJob?.cancel()
+        aviatorAssistJob?.cancel()
         unlockedVaultKey = null
         sessionMonitorSyncService?.stop()
+        LocalAviatorServer.stopServer()
         dismissPopupWebView()
         exitFullscreenVideo()
         webViewPool.releaseAllViewsPreservingSession()

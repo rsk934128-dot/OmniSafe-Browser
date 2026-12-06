@@ -33,10 +33,13 @@ import androidx.compose.material.icons.rounded.AddToHomeScreen
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CodeOff
+import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.FlightTakeoff
 import androidx.compose.material.icons.rounded.Https
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Shield
@@ -84,6 +87,7 @@ import com.example.data.SecurityConfig
 import com.example.data.TorProxyState
 import com.example.data.VpnServerProfile
 import com.example.data.VpnTunnelStatus
+import com.example.gaming.AviatorServerState
 import com.example.ui.AutoAgentUiState
 import com.example.ui.theme.LocalShieldColors
 
@@ -144,18 +148,24 @@ fun StartPageContent(
     onToggleFingerprint: (Boolean) -> Unit,
     onToggleAdBlocker: (Boolean) -> Unit = {},
     onTogglePopupBlocker: (Boolean) -> Unit = {},
+    onToggleDesktopMode: (Boolean) -> Unit = {},
     onTestTorSocket: () -> Unit,
     onOpenSecuritySettings: () -> Unit,
     vpnStatus: VpnTunnelStatus = VpnTunnelStatus.Disconnected,
     onConnectVpnAfterConsent: (VpnServerProfile) -> Unit = {},
     onDisconnectVpn: () -> Unit = {},
     onOpenVpnHub: () -> Unit = {},
+    onOpenTorVpnOnboarding: () -> Unit = {},
     autoAgent: AutoAgentUiState = AutoAgentUiState(),
     onRunAutonomousTask: (String) -> Unit = {},
     onStopAutonomousTask: () -> Unit = {},
     onOpenAutoAgentPanel: () -> Unit = {},
     onOpenGeminiAssistant: () -> Unit = {},
     onOpenAiSetup: () -> Unit = {},
+    aviatorServerState: AviatorServerState = AviatorServerState(),
+    onOpenLocalGamingServer: () -> Unit = {},
+    onStartLocalGamingServer: () -> Unit = {},
+    onStopLocalGamingServer: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -260,12 +270,20 @@ fun StartPageContent(
                             }
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f),
+                                color = if (tab.isDesktopMode) {
+                                    shieldColors.secureGreen.copy(alpha = 0.22f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f)
+                                },
                             ) {
                                 Text(
-                                    text = "SEED #${tab.fingerprintSeed} • ${tab.userAgentLabel}",
+                                    text = if (tab.isDesktopMode) {
+                                        "PC • #${tab.fingerprintSeed} • ${tab.userAgentLabel}"
+                                    } else {
+                                        "SEED #${tab.fingerprintSeed} • ${tab.userAgentLabel}"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurface,
+                                    color = if (tab.isDesktopMode) shieldColors.secureGreen else MaterialTheme.colorScheme.onSurface,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
@@ -606,6 +624,27 @@ fun StartPageContent(
                         }
                         Surface(
                             shape = RoundedCornerShape(8.dp),
+                            color = shieldColors.torAccent.copy(alpha = 0.18f),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onOpenTorVpnOnboarding)
+                                .testTag("start_auto_tor_vpn_button"),
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .padding(horizontal = 12.dp),
+                            ) {
+                                Text(
+                                    text = "Auto Tor+VPN",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = shieldColors.torAccent,
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
@@ -619,11 +658,100 @@ fun StartPageContent(
                                     .padding(horizontal = 12.dp),
                             ) {
                                 Text(
-                                    text = "Web Links Hub",
+                                    text = "Web Hub",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Local Aviator Gaming Server (Wave & DC) Card
+        item {
+            val isServerOn = aviatorServerState.serverRunning
+            val gamingTint = if (isServerOn) shieldColors.secureGreen else shieldColors.warningAmber
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 640.dp)
+                    .testTag("start_local_gaming_card"),
+                shape = MaterialTheme.shapes.medium,
+                color = gamingTint.copy(alpha = 0.10f),
+                border = BorderStroke(1.dp, gamingTint.copy(alpha = 0.45f)),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FlightTakeoff,
+                        contentDescription = "Local Aviator Gaming Server",
+                        tint = gamingTint,
+                        modifier = Modifier.size(22.dp),
+                    )
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable(onClick = onOpenLocalGamingServer),
+                    ) {
+                        Text(
+                            text = if (isServerOn) {
+                                "Aviator Server ON (${aviatorServerState.endpointUrl})"
+                            } else {
+                                "Local Aviator Gaming Server (Wave & DC)"
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            color = gamingTint,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = if (isServerOn) {
+                                "DC Safe: ${"%.2f".format(aviatorServerState.suggestedCashOutX)}x • ${aviatorServerState.balance.toInt()} CR"
+                            } else {
+                                "Self-hosted 127.0.0.1 crash game with Wave & DC Cash-Out"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (isServerOn) MaterialTheme.colorScheme.error.copy(alpha = 0.2f) else gamingTint.copy(alpha = 0.2f),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                if (isServerOn) onStopLocalGamingServer() else onOpenLocalGamingServer()
+                            }
+                            .testTag("start_local_gaming_power_button"),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .height(48.dp)
+                                .padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PowerSettingsNew,
+                                contentDescription = if (isServerOn) "Turn OFF Server" else "Open Server",
+                                tint = if (isServerOn) MaterialTheme.colorScheme.error else gamingTint,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = if (isServerOn) "OFF" else "Open",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (isServerOn) MaterialTheme.colorScheme.error else gamingTint,
+                            )
                         }
                     }
                 }
@@ -637,6 +765,7 @@ fun StartPageContent(
                     torProxyState = torProxyState,
                     endpoint = config.torEndpoint,
                     onTestSocket = onTestTorSocket,
+                    onAutoSetup = onOpenTorVpnOnboarding,
                     onConfigureProxy = onOpenSecuritySettings,
                     modifier = Modifier.widthIn(max = 640.dp),
                 )
@@ -864,6 +993,21 @@ fun StartPageContent(
                         modifier = Modifier.weight(1f),
                     )
                 }
+
+                ShieldToggleTile(
+                    title = "Desktop Mode",
+                    subtitle = if (tab.isDesktopMode) {
+                        "ON (${tab.userAgentLabel})"
+                    } else {
+                        "Mobile View (Tap for Desktop Site)"
+                    },
+                    enabled = tab.isDesktopMode,
+                    icon = Icons.Rounded.DesktopWindows,
+                    accent = shieldColors.secureGreen,
+                    testTag = "tile_desktop_mode",
+                    onClick = { onToggleDesktopMode(!tab.isDesktopMode) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         }
 
@@ -964,6 +1108,7 @@ private fun TorStatusPanel(
     torProxyState: TorProxyState,
     endpoint: String,
     onTestSocket: () -> Unit,
+    onAutoSetup: () -> Unit,
     onConfigureProxy: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -981,7 +1126,7 @@ private fun TorStatusPanel(
         )
         is TorProxyState.Unreachable -> Triple(
             "Tor Proxy Unreachable",
-            "Start Orbot or a local Tor proxy at $endpoint for .onion routing.",
+            "Tap Auto-Setup to detect or wake Orbot & Encrypted VPN automatically.",
             shieldColors.warningAmber,
         )
         is TorProxyState.UnsupportedApi -> Triple(
@@ -1032,8 +1177,16 @@ private fun TorStatusPanel(
                     color = statusColor.copy(alpha = 0.2f),
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
-                        .clickable(onClick = onTestSocket)
-                        .testTag("test_tor_socket_button"),
+                        .clickable(
+                            onClick = if (torProxyState is TorProxyState.Unreachable) onAutoSetup else onTestSocket,
+                        )
+                        .testTag(
+                            if (torProxyState is TorProxyState.Unreachable) {
+                                "tor_panel_auto_connect_button"
+                            } else {
+                                "test_tor_socket_button"
+                            },
+                        ),
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -1042,12 +1195,12 @@ private fun TorStatusPanel(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Test socket",
+                            contentDescription = if (torProxyState is TorProxyState.Unreachable) "Auto-setup Tor and VPN" else "Test socket",
                             tint = statusColor,
                             modifier = Modifier.size(14.dp),
                         )
                         Text(
-                            text = "Test",
+                            text = if (torProxyState is TorProxyState.Unreachable) "Auto-Setup" else "Test",
                             style = MaterialTheme.typography.labelLarge,
                             color = statusColor,
                         )

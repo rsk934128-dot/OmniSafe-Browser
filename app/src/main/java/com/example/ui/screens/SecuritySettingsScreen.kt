@@ -30,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CodeOff
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Fingerprint
@@ -40,6 +41,7 @@ import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
@@ -68,10 +70,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
 import com.example.browser.TorProxyController
+import com.example.data.BatteryPerformanceProfile
 import com.example.data.SecurityConfig
 import com.example.ui.BrowserUiState
 import com.example.ui.BrowserViewModel
@@ -371,6 +376,15 @@ fun SecuritySettingsScreen(
                 }
             }
 
+            // 3b. Speed & Battery Performance Profile Card
+            item {
+                BatteryPerformanceCard(
+                    currentProfile = config.batteryProfile,
+                    cachedTabCount = viewModel.webViewPool.pooledTabCount(),
+                    onSelectProfile = viewModel::setBatteryPerformanceProfile,
+                )
+            }
+
             // 4. Background Browser & Tor Keep-Alive Foreground Service Card
             item {
                 BackgroundKeepAliveCard(
@@ -644,6 +658,122 @@ private fun SettingsSwitchItem(
             onCheckedChange = onCheckedChange,
             modifier = Modifier.testTag(switchTestTag),
         )
+    }
+}
+
+@Composable
+private fun BatteryPerformanceCard(
+    currentProfile: BatteryPerformanceProfile,
+    cachedTabCount: Int,
+    onSelectProfile: (BatteryPerformanceProfile) -> Unit,
+) {
+    val shieldColors = LocalShieldColors.current
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .widthIn(max = 640.dp)
+            .testTag("settings_battery_performance_card"),
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Speed,
+                    contentDescription = stringResource(R.string.battery_profile_card_title),
+                    tint = shieldColors.secureGreen,
+                    modifier = Modifier.size(24.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.battery_profile_card_title),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Text(
+                        text = stringResource(R.string.battery_profile_card_subtitle),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = shieldColors.secureGreen.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, shieldColors.secureGreen.copy(alpha = 0.38f)),
+            ) {
+                Text(
+                    text = "Active RAM Tabs: $cachedTabCount / ${currentProfile.maxCachedTabs} max • " +
+                        if (currentProfile.pauseInactiveTabs) "Idle Tab Hibernation ON" else "All Tabs Kept Warm",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = shieldColors.secureGreen,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                )
+            }
+
+            BatteryPerformanceProfile.entries.forEach { profile ->
+                val isSelected = profile == currentProfile
+                val accent = if (isSelected) shieldColors.secureGreen else MaterialTheme.colorScheme.outline
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("battery_profile_${profile.name.lowercase()}")
+                        .clickable { onSelectProfile(profile) },
+                    shape = MaterialTheme.shapes.medium,
+                    color = if (isSelected) {
+                        shieldColors.secureGreen.copy(alpha = 0.12f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                    },
+                    border = BorderStroke(
+                        width = if (isSelected) 1.5.dp else 1.dp,
+                        color = accent.copy(alpha = if (isSelected) 0.7f else 0.35f),
+                    ),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = profile.label,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.onSurface
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                            Text(
+                                text = profile.summary,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (isSelected) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = "${profile.label} selected",
+                                tint = shieldColors.secureGreen,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -215,6 +215,7 @@ class LiveMonitorForegroundService : Service() {
     private var latestMediaActive: Boolean = false
     private var latestMediaTitle: String = ""
     private var latestMediaSessionPaused: Boolean = false
+    private var lastNotificationSignature: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -283,6 +284,9 @@ class LiveMonitorForegroundService : Service() {
                 mediaSessionHandler?.handlePauseFromSession(abandonFocus = false)
                 latestMediaActive = false
                 latestMediaSessionPaused = true
+                if (!latestConfig.backgroundLiveServiceEnabled) {
+                    releaseWakeAndWifiLocks()
+                }
                 promoteToForeground(
                     buildNotification(
                         stats = latestStats,
@@ -397,41 +401,21 @@ class LiveMonitorForegroundService : Service() {
                     if (cfg.browserMode == BrowserMode.TOR_ONION) {
                         while (isActive) {
                             val nextTorState = checkTorConnectivityOnce(cfg)
-                            if (nextTorState != latestTorState) {
-                                latestTorState = nextTorState
-                                LiveSessionRuntime.updateTorProxyState(nextTorState)
-                            } else {
-                                LiveSessionRuntime.updateTorProxyState(nextTorState)
+                            val torStateChanged = nextTorState != latestTorState
+                            latestTorState = nextTorState
+                            LiveSessionRuntime.updateTorProxyState(nextTorState)
+                            if (torStateChanged) {
+                                notifyIfStateChanged(config = cfg)
                             }
-                            updateNotification(
-                                buildNotification(
-                                    stats = latestStats,
-                                    config = cfg,
-                                    syncStatus = latestSyncStatus,
-                                    torState = latestTorState,
-                                    isMediaActive = latestMediaActive,
-                                    mediaTitle = latestMediaTitle,
-                                    isMediaPausedSession = latestMediaSessionPaused,
-                                    mediaSessionToken = mediaSessionHandler?.sessionToken,
-                                ),
-                            )
                             delay(cfg.circuitPrivacyLevel.livePollIntervalMs)
                         }
                     } else {
+                        val torStateChanged = latestTorState != TorProxyState.Inactive
                         latestTorState = TorProxyState.Inactive
                         LiveSessionRuntime.updateTorProxyState(TorProxyState.Inactive)
-                        updateNotification(
-                            buildNotification(
-                                stats = latestStats,
-                                config = cfg,
-                                syncStatus = latestSyncStatus,
-                                torState = latestTorState,
-                                isMediaActive = latestMediaActive,
-                                mediaTitle = latestMediaTitle,
-                                isMediaPausedSession = latestMediaSessionPaused,
-                                mediaSessionToken = mediaSessionHandler?.sessionToken,
-                            ),
-                        )
+                        if (torStateChanged) {
+                            notifyIfStateChanged(config = cfg)
+                        }
                     }
                 }
             }
@@ -538,6 +522,11 @@ class LiveMonitorForegroundService : Service() {
                             durationMs = snap.durationMs,
                         )
                     }
+                    if (snap.isPlaying && lastNotifPlaying == false) {
+                        acquireWakeAndWifiLocks()
+                    } else if (!snap.isPlaying && lastNotifPlaying == true && !latestConfig.backgroundLiveServiceEnabled) {
+                        releaseWakeAndWifiLocks()
+                    }
                     if (lastNotifPlaying != snap.isPlaying ||
                         lastNotifPaused != latestMediaSessionPaused ||
                         lastNotifTitle != snap.title
@@ -545,17 +534,10 @@ class LiveMonitorForegroundService : Service() {
                         lastNotifPlaying = snap.isPlaying
                         lastNotifPaused = latestMediaSessionPaused
                         lastNotifTitle = snap.title
-                        updateNotification(
-                            buildNotification(
-                                stats = latestStats,
-                                config = latestConfig,
-                                syncStatus = latestSyncStatus,
-                                torState = latestTorState,
-                                isMediaActive = snap.isPlaying,
-                                mediaTitle = snap.title,
-                                isMediaPausedSession = latestMediaSessionPaused,
-                                mediaSessionToken = mediaSessionHandler?.sessionToken,
-                            ),
+                        notifyIfStateChanged(
+                            isMediaActive = snap.isPlaying,
+                            mediaTitle = snap.title,
+                            isMediaPausedSession = latestMediaSessionPaused,
                         )
                     }
                 }
@@ -566,18 +548,7 @@ class LiveMonitorForegroundService : Service() {
             statsFlow.collectLatest { (cfg, stats) ->
                 latestConfig = cfg
                 latestStats = stats
-                updateNotification(
-                    buildNotification(
-                        stats = stats,
-                        config = cfg,
-                        syncStatus = latestSyncStatus,
-                        torState = latestTorState,
-                        isMediaActive = latestMediaActive,
-                        mediaTitle = latestMediaTitle,
-                        isMediaPausedSession = latestMediaSessionPaused,
-                        mediaSessionToken = mediaSessionHandler?.sessionToken,
-                    ),
-                )
+                notifyIfStateChanged(stats = stats, config = cfg)
             }
         }
     }
@@ -748,12 +719,66 @@ class LiveMonitorForegroundService : Service() {
     }
 
     private fun promoteToForeground(notification: Notification) {
+        lastNotificationSignature = null
         val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
         } else {
             0
         }
         ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
+    }
+
+    private fun computeNotificationSignature(
+        stats: SessionGuardStats,
+        config: SecurityConfig,
+        syncStatus: SessionMonitorSyncStatus,
+        torState: TorProxyState,
+        isMediaActive: Boolean,
+        mediaTitle: String,
+        isMediaPausedSession: Boolean,
+    ): String {
+        val torKey = when (torState) {
+            is TorProxyState.Connected -> "C:${torState.latencyMs / 50}"
+            is TorProxyState.Unreachable -> "U"
+            is TorProxyState.Checking -> "K"
+            is TorProxyState.UnsupportedApi -> "X"
+            TorProxyState.Inactive -> "I"
+        }
+        return "${stats.elapsedMinutes}|${stats.totalRounds}|${config.browserMode.name}|${config.liveCloudMonitorSyncEnabled}|${syncStatus::class.simpleName}|$torKey|$isMediaActive|$mediaTitle|$isMediaPausedSession"
+    }
+
+    private fun notifyIfStateChanged(
+        stats: SessionGuardStats = latestStats,
+        config: SecurityConfig = latestConfig,
+        syncStatus: SessionMonitorSyncStatus = latestSyncStatus,
+        torState: TorProxyState = latestTorState,
+        isMediaActive: Boolean = latestMediaActive,
+        mediaTitle: String = latestMediaTitle,
+        isMediaPausedSession: Boolean = latestMediaSessionPaused,
+    ) {
+        val sig = computeNotificationSignature(
+            stats = stats,
+            config = config,
+            syncStatus = syncStatus,
+            torState = torState,
+            isMediaActive = isMediaActive,
+            mediaTitle = mediaTitle,
+            isMediaPausedSession = isMediaPausedSession,
+        )
+        if (sig == lastNotificationSignature) return
+        lastNotificationSignature = sig
+        updateNotification(
+            buildNotification(
+                stats = stats,
+                config = config,
+                syncStatus = syncStatus,
+                torState = torState,
+                isMediaActive = isMediaActive,
+                mediaTitle = mediaTitle,
+                isMediaPausedSession = isMediaPausedSession,
+                mediaSessionToken = mediaSessionHandler?.sessionToken,
+            ),
+        )
     }
 
     private fun updateNotification(notification: Notification) {

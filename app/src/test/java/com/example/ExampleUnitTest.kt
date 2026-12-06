@@ -717,4 +717,341 @@ class ExampleUnitTest {
         assertEquals("LOSS", domLossHint.outcomeHint)
         assertEquals(-50.0, domLossHint.profitDelta ?: 0.0, 0.01)
     }
+
+    @Test
+    fun desktopMode_selectsDesktopUserAgentInjectsViewportAndMapsKnownMobileHosts() {
+        val mobileSurface = PrivacyScripts.profileForSeed("SEED01", com.example.data.BrowserMode.SURFACE, isDesktopMode = false)
+        assertTrue(mobileSurface.userAgent.contains("Mobile"))
+
+        val desktopSurface = PrivacyScripts.profileForSeed("SEED01", com.example.data.BrowserMode.SURFACE, isDesktopMode = true)
+        assertFalse(desktopSurface.userAgent.contains("Mobile"))
+        assertTrue(
+            desktopSurface.platform == "Linux x86_64" ||
+                desktopSurface.platform == "Win32" ||
+                desktopSurface.platform == "MacIntel",
+        )
+
+        val desktopTor = PrivacyScripts.profileForSeed("TOR99", com.example.data.BrowserMode.TOR_ONION, isDesktopMode = true)
+        assertFalse(desktopTor.userAgent.contains("Mobile"))
+
+        val desktopScriptOnly = PrivacyScripts.buildHardeningScript(
+            seed = "SEED01",
+            enableWebRtcGuard = false,
+            enableFingerprintRandomization = false,
+            mode = com.example.data.BrowserMode.SURFACE,
+            enableCosmeticAdBlock = false,
+            enablePopupGuard = false,
+            enableBackgroundMediaPlayback = false,
+            isDesktopMode = true,
+        )
+        assertTrue(desktopScriptOnly.contains("__osDesktopModeInstalled"))
+        assertTrue(desktopScriptOnly.contains("width=1280"))
+        assertTrue(desktopScriptOnly.contains("maxTouchPoints"))
+        assertTrue(desktopScriptOnly.contains(desktopSurface.platform))
+
+        assertEquals(
+            "https://www.youtube.com/watch?v=abc",
+            PrivacyScripts.resolveDesktopReloadUrl("https://m.youtube.com/watch?v=abc"),
+        )
+        assertEquals(
+            "https://en.wikipedia.org/wiki/Tor",
+            PrivacyScripts.resolveDesktopReloadUrl("https://en.m.wikipedia.org/wiki/Tor"),
+        )
+        assertNull(PrivacyScripts.resolveDesktopReloadUrl("https://m.expertoption.com/trade"))
+        assertNull(PrivacyScripts.resolveDesktopReloadUrl("https://github.com/trending"))
+        assertNull(PrivacyScripts.resolveDesktopReloadUrl("about:start"))
+    }
+
+    @Test
+    fun torProxyCandidates_prioritizesPreferredAndDeduplicatesStandardPorts() {
+        val defaultCandidates = com.example.browser.TorProxyController.buildTorProbeCandidates(
+            preferredHost = "127.0.0.1",
+            preferredPort = 9050,
+            preferredProtocol = com.example.data.ProxyProtocol.SOCKS5,
+        )
+        assertEquals(3, defaultCandidates.size)
+        assertEquals("socks5://127.0.0.1:9050", defaultCandidates[0].endpoint)
+        assertEquals("http://127.0.0.1:8118", defaultCandidates[1].endpoint)
+        assertEquals("socks5://127.0.0.1:9150", defaultCandidates[2].endpoint)
+
+        val customCandidates = com.example.browser.TorProxyController.buildTorProbeCandidates(
+            preferredHost = "192.168.1.50",
+            preferredPort = 9999,
+            preferredProtocol = com.example.data.ProxyProtocol.HTTP,
+        )
+        assertEquals("http://192.168.1.50:9999", customCandidates.first().endpoint)
+        assertTrue(customCandidates.any { it.endpoint == "socks5://127.0.0.1:9050" })
+        assertTrue(customCandidates.any { it.endpoint == "socks5://192.168.1.50:9050" })
+    }
+
+    @Test
+    fun torOnboardingPolicy_resolvesCorrectStepForDiscoveredAndInstalledProviders() {
+        val discovered = com.example.browser.DiscoveredTorEndpoint(
+            host = "127.0.0.1",
+            port = 8118,
+            protocol = com.example.data.ProxyProtocol.HTTP,
+            latencyMs = 4L,
+            sourceLabel = "Orbot / Privoxy HTTP",
+            changedFromPreferred = true,
+        )
+        assertEquals(
+            com.example.data.TorOnboardingStep.READY,
+            com.example.browser.TorOnboardingPolicy.resolveStepAfterDiscovery(
+                discovered = discovered,
+                installedProvider = null,
+            ),
+        )
+        assertEquals(
+            com.example.data.TorOnboardingStep.TOR_APP_NOT_INSTALLED,
+            com.example.browser.TorOnboardingPolicy.resolveStepAfterDiscovery(
+                discovered = null,
+                installedProvider = null,
+            ),
+        )
+        assertEquals(
+            com.example.data.TorOnboardingStep.STARTING_TOR_DAEMON,
+            com.example.browser.TorOnboardingPolicy.resolveStepAfterDiscovery(
+                discovered = null,
+                installedProvider = com.example.data.TorAppProvider.ORBOT,
+                silentPollExhausted = false,
+            ),
+        )
+        assertEquals(
+            com.example.data.TorOnboardingStep.AWAITING_TOR_APP_START,
+            com.example.browser.TorOnboardingPolicy.resolveStepAfterDiscovery(
+                discovered = null,
+                installedProvider = com.example.data.TorAppProvider.ORBOT,
+                silentPollExhausted = true,
+            ),
+        )
+        assertEquals(
+            com.example.data.TorOnboardingStep.AWAITING_TOR_APP_START,
+            com.example.browser.TorOnboardingPolicy.resolveStepAfterDiscovery(
+                discovered = null,
+                installedProvider = com.example.data.TorAppProvider.INVIZIBLE_PRO_GP,
+                silentPollExhausted = false,
+            ),
+        )
+    }
+
+    @Test
+    fun batteryOptimizationPolicy_controlsBackgroundKeepAlivePowerLocksAndLruEviction() {
+        assertFalse(
+            com.example.browser.BatteryOptimizationPolicy.shouldKeepBackgroundWebAlive(
+                isMediaPlaying = false,
+                backgroundLiveServiceEnabled = false,
+            ),
+        )
+        assertTrue(
+            com.example.browser.BatteryOptimizationPolicy.shouldKeepBackgroundWebAlive(
+                isMediaPlaying = true,
+                backgroundLiveServiceEnabled = false,
+            ),
+        )
+        assertTrue(
+            com.example.browser.BatteryOptimizationPolicy.shouldKeepBackgroundWebAlive(
+                isMediaPlaying = false,
+                backgroundLiveServiceEnabled = true,
+            ),
+        )
+
+        assertFalse(
+            com.example.browser.BatteryOptimizationPolicy.shouldAcquirePowerLocks(
+                isMediaPlaying = false,
+                backgroundLiveServiceEnabled = false,
+            ),
+        )
+        assertTrue(
+            com.example.browser.BatteryOptimizationPolicy.shouldAcquirePowerLocks(
+                isMediaPlaying = true,
+                backgroundLiveServiceEnabled = false,
+            ),
+        )
+
+        // With 5 tabs and maxCachedTabs = 2, keep activeTabId & playingMediaTabIds, evict oldest idle tabs first
+        val evicted = com.example.browser.BatteryOptimizationPolicy.selectEvictableTabIds(
+            accessOrderOldestFirst = listOf("tab_1", "tab_2", "tab_3", "tab_4", "tab_5"),
+            activeTabId = "tab_2",
+            playingMediaTabIds = setOf("tab_3"),
+            maxCachedTabs = 2,
+        )
+        assertEquals(listOf("tab_1", "tab_4", "tab_5"), evicted)
+
+        val underLimit = com.example.browser.BatteryOptimizationPolicy.selectEvictableTabIds(
+            accessOrderOldestFirst = listOf("tab_1", "tab_2"),
+            activeTabId = "tab_2",
+            playingMediaTabIds = emptySet(),
+            maxCachedTabs = 4,
+        )
+        assertTrue(underLimit.isEmpty())
+    }
+
+    @Test
+    fun aviatorWaveDcEngine_evaluatesWaveSignalsAndAutoCashOutCleanly() {
+        repeat(20) {
+            val (crashAt, suggestedX) = com.example.gaming.AviatorWaveDcEngine.generateRoundEnvelope()
+            assertTrue(crashAt >= 1.14f)
+            assertTrue(suggestedX >= 1.08f && suggestedX < crashAt)
+        }
+
+        val (_, earlySig) = com.example.gaming.AviatorWaveDcEngine.evaluateWaveAndDc(
+            elapsedSec = 0.8f,
+            currentMultiplier = 1.10f,
+            suggestedCashOutX = 2.00f,
+        )
+        assertEquals(com.example.gaming.DcCashOutSignal.CLIMBING, earlySig)
+
+        val (peakEnergy, peakSig) = com.example.gaming.AviatorWaveDcEngine.evaluateWaveAndDc(
+            elapsedSec = 5.5f,
+            currentMultiplier = 2.00f,
+            suggestedCashOutX = 2.00f,
+        )
+        assertEquals(com.example.gaming.DcCashOutSignal.CASH_OUT_NOW, peakSig)
+        assertTrue(peakEnergy in 8..100)
+
+        val (_, riskSig) = com.example.gaming.AviatorWaveDcEngine.evaluateWaveAndDc(
+            elapsedSec = 8.0f,
+            currentMultiplier = 2.60f,
+            suggestedCashOutX = 2.00f,
+        )
+        assertEquals(com.example.gaming.DcCashOutSignal.HIGH_RISK, riskSig)
+
+        assertTrue(
+            com.example.gaming.AviatorWaveDcEngine.shouldAutoCashOut(
+                currentMultiplier = 1.98f,
+                autoCashOutX = 5.00f,
+                waveAutoCashOut = true,
+                dcSignal = com.example.gaming.DcCashOutSignal.CASH_OUT_NOW,
+            ),
+        )
+        assertTrue(
+            com.example.gaming.AviatorWaveDcEngine.shouldAutoCashOut(
+                currentMultiplier = 2.50f,
+                autoCashOutX = 2.50f,
+                waveAutoCashOut = false,
+                dcSignal = com.example.gaming.DcCashOutSignal.SAFE_WINDOW,
+            ),
+        )
+    }
+
+    @Test
+    fun localAviatorServer_startsServesHttpHtmlJsonAndStopsCleanlyOnOffButton() {
+        val started = com.example.gaming.LocalAviatorServer.startServer(preferredPort = 0)
+        try {
+            assertTrue(started.serverRunning)
+            assertTrue(started.gameEnabled)
+            assertTrue(com.example.gaming.LocalAviatorServer.isServerUrl(started.endpointUrl))
+
+            // Verify HTML5 game bundle is served locally on 127.0.0.1
+            val htmlConn = (java.net.URL(started.endpointUrl).openConnection() as java.net.HttpURLConnection).apply {
+                connectTimeout = 2000
+                readTimeout = 2000
+            }
+            assertEquals(200, htmlConn.responseCode)
+            val html = htmlConn.inputStream.bufferedReader().use { it.readText() }
+            assertTrue(html.contains("Aviator Local Gaming Server"))
+            assertTrue(html.contains("waveCanvas"))
+            htmlConn.disconnect()
+
+            // Verify JSON /api/state works
+            val stateConn = (java.net.URL("${started.endpointUrl}/api/state").openConnection() as java.net.HttpURLConnection).apply {
+                connectTimeout = 2000
+                readTimeout = 2000
+            }
+            assertEquals(200, stateConn.responseCode)
+            val stateJson = stateConn.inputStream.bufferedReader().use { it.readText() }
+            assertTrue(stateJson.contains("\"serverRunning\":true"))
+            stateConn.disconnect()
+
+            // Verify Place Bet + Game OFF refunds active stake & sets PAUSED
+            val afterBet = com.example.gaming.LocalAviatorServer.placeBet(amount = 200.0, autoCashOutX = 2.0f, waveAutoCashOut = true)
+            assertEquals(9800.0, afterBet.balance, 0.01)
+            assertEquals(200.0, afterBet.activeBet, 0.01)
+
+            com.example.gaming.LocalAviatorServer.setGameEnabled(false)
+            val paused = com.example.gaming.LocalAviatorServer.state.value
+            assertFalse(paused.gameEnabled)
+            assertEquals(com.example.gaming.AviatorRoundPhase.PAUSED, paused.phase)
+            assertEquals(10000.0, paused.balance, 0.01)
+            assertEquals(0.0, paused.activeBet, 0.01)
+        } finally {
+            com.example.gaming.LocalAviatorServer.stopServer()
+        }
+
+        val stopped = com.example.gaming.LocalAviatorServer.state.value
+        assertFalse(stopped.serverRunning)
+        assertEquals(com.example.gaming.AviatorRoundPhase.OFFLINE, stopped.phase)
+        assertFalse(com.example.gaming.LocalAviatorServer.isServerUrl(started.endpointUrl))
+    }
+
+    @Test
+    fun aviatorWebAssistEngine_parsesDomSnapshotTracksTargetsAndResetsBetweenRounds() {
+        assertEquals(2.45f, com.example.gaming.AviatorWebAssistEngine.parseMultiplierText("2.45x") ?: 0f, 0.001f)
+        assertEquals(10.0f, com.example.gaming.AviatorWebAssistEngine.parseMultiplierText("10×") ?: 0f, 0.001f)
+        assertNull(com.example.gaming.AviatorWebAssistEngine.parseMultiplierText("0.50x"))
+        assertNull(com.example.gaming.AviatorWebAssistEngine.parseMultiplierText("hello"))
+
+        val wrappedEvalJson = "\"{\\\"observedMultiplier\\\":1.85,\\\"cashOutButton\\\":{\\\"action\\\":\\\"CASHOUT\\\",\\\"label\\\":\\\"CASH OUT\\\",\\\"normX\\\":0.28,\\\"normY\\\":0.84,\\\"enabled\\\":true},\\\"betButton\\\":{\\\"action\\\":\\\"BET\\\",\\\"label\\\":\\\"BET\\\",\\\"normX\\\":0.72,\\\"normY\\\":0.84,\\\"enabled\\\":false}}\""
+        val snap = com.example.gaming.AviatorWebAssistEngine.parseDomSnapshotJson(wrappedEvalJson)
+        assertEquals(1.85f, snap.observedMultiplier ?: 0f, 0.001f)
+        assertNotNull(snap.cashOutButton)
+        assertEquals("CASH OUT", snap.cashOutButton?.label)
+        assertEquals(0.28f, snap.cashOutButton?.normX ?: 0f, 0.001f)
+        assertTrue(snap.cashOutButton?.enabled == true)
+        assertNotNull(snap.betButton)
+        assertFalse(snap.betButton?.enabled ?: true)
+
+        assertFalse(
+            com.example.gaming.AviatorWebAssistEngine.evaluateTargetHit(
+                observedMultiplier = 1.85f,
+                targetCashOutX = 2.00f,
+                alreadyTriggeredThisRound = false,
+            ),
+        )
+        assertTrue(
+            com.example.gaming.AviatorWebAssistEngine.evaluateTargetHit(
+                observedMultiplier = 2.02f,
+                targetCashOutX = 2.00f,
+                alreadyTriggeredThisRound = false,
+            ),
+        )
+        assertFalse(
+            com.example.gaming.AviatorWebAssistEngine.evaluateTargetHit(
+                observedMultiplier = 2.50f,
+                targetCashOutX = 2.00f,
+                alreadyTriggeredThisRound = true,
+            ),
+        )
+
+        assertTrue(
+            com.example.gaming.AviatorWebAssistEngine.shouldResetRoundTrigger(
+                previousMultiplier = 2.40f,
+                currentMultiplier = 1.02f,
+            ),
+        )
+        assertFalse(
+            com.example.gaming.AviatorWebAssistEngine.shouldResetRoundTrigger(
+                previousMultiplier = 1.85f,
+                currentMultiplier = 1.98f,
+            ),
+        )
+
+        // Prefers DOM-detected Cash Out button over pinned spot; falls back cleanly to pinned spot for Canvas games
+        val domAndPinned = com.example.gaming.AviatorWebAssistUiState(
+            detectedCashOutNormX = 0.30f,
+            detectedCashOutNormY = 0.85f,
+            pinnedCustomNormX = 0.55f,
+            pinnedCustomNormY = 0.90f,
+        )
+        assertEquals(0.30f to 0.85f, com.example.gaming.AviatorWebAssistEngine.resolveTapTarget(domAndPinned))
+
+        val canvasOnly = com.example.gaming.AviatorWebAssistUiState(
+            detectedCashOutNormX = null,
+            detectedCashOutNormY = null,
+            pinnedCustomNormX = 0.55f,
+            pinnedCustomNormY = 0.90f,
+        )
+        assertEquals(0.55f to 0.90f, com.example.gaming.AviatorWebAssistEngine.resolveTapTarget(canvasOnly))
+        assertNull(com.example.gaming.AviatorWebAssistEngine.resolveTapTarget(com.example.gaming.AviatorWebAssistUiState()))
+    }
 }

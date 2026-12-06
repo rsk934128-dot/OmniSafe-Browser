@@ -12,4 +12,5 @@ object Routes {
     const val ROUTE_ADMIN_SETTINGS = "admin_settings"
     const val ROUTE_VPN_CONNECT = "vpn_connect"
     const val ROUTE_GEMINI_ASSISTANT = "gemini_assistant"
+    const val ROUTE_LOCAL_GAMING_SERVER = "local_gaming_server"
 }

@@ -46,14 +46,64 @@ object PrivacyScripts {
         ),
     )
 
+    private val desktopProfiles = listOf(
+        SpoofedUserAgentProfile(
+            label = "Desktop Chrome Linux",
+            userAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            platform = "Linux x86_64",
+        ),
+        SpoofedUserAgentProfile(
+            label = "Desktop Windows Chrome",
+            userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            platform = "Win32",
+        ),
+        SpoofedUserAgentProfile(
+            label = "Desktop macOS Chrome",
+            userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            platform = "MacIntel",
+        ),
+    )
+
     fun profileForSeed(seed: String): SpoofedUserAgentProfile {
-        return profileForSeed(seed, BrowserMode.SURFACE)
+        return profileForSeed(seed, BrowserMode.SURFACE, isDesktopMode = false)
     }
 
-    fun profileForSeed(seed: String, mode: BrowserMode): SpoofedUserAgentProfile {
-        val pool = if (mode == BrowserMode.SURFACE) surfaceMobileProfiles else userAgentProfiles
+    fun profileForSeed(
+        seed: String,
+        mode: BrowserMode,
+        isDesktopMode: Boolean = false,
+    ): SpoofedUserAgentProfile {
+        val pool = when {
+            isDesktopMode -> desktopProfiles
+            mode == BrowserMode.SURFACE -> surfaceMobileProfiles
+            else -> userAgentProfiles
+        }
         val index = (seed.hashCode() and 0x7FFFFFFF) % pool.size
         return pool[index]
+    }
+
+    fun resolveDesktopReloadUrl(currentUrl: String?): String? {
+        val raw = currentUrl?.trim().orEmpty()
+        if (!raw.startsWith("http://", ignoreCase = true) &&
+            !raw.startsWith("https://", ignoreCase = true)
+        ) {
+            return null
+        }
+        val schemeEnd = raw.indexOf("://")
+        if (schemeEnd < 0) return null
+        val scheme = raw.substring(0, schemeEnd + 3)
+        val rest = raw.substring(schemeEnd + 3)
+        val slashIdx = rest.indexOf('/')
+        val host = if (slashIdx >= 0) rest.substring(0, slashIdx) else rest
+        val tail = if (slashIdx >= 0) rest.substring(slashIdx) else ""
+        val lowerHost = host.lowercase()
+        val mappedHost = when {
+            lowerHost == "m.youtube.com" -> "www.youtube.com"
+            lowerHost == "m.facebook.com" -> "www.facebook.com"
+            lowerHost.endsWith(".m.wikipedia.org") -> lowerHost.replace(".m.wikipedia.org", ".wikipedia.org")
+            else -> null
+        } ?: return null
+        return "$scheme$mappedHost$tail"
     }
 
     fun buildHardeningScript(
@@ -64,16 +114,18 @@ object PrivacyScripts {
         enableCosmeticAdBlock: Boolean = false,
         enablePopupGuard: Boolean = false,
         enableBackgroundMediaPlayback: Boolean = true,
+        isDesktopMode: Boolean = false,
     ): String {
         if (!enableWebRtcGuard &&
             !enableFingerprintRandomization &&
             !enableCosmeticAdBlock &&
             !enablePopupGuard &&
-            !enableBackgroundMediaPlayback
+            !enableBackgroundMediaPlayback &&
+            !isDesktopMode
         ) {
             return ""
         }
-        val profile = profileForSeed(seed, mode)
+        val profile = profileForSeed(seed, mode, isDesktopMode = isDesktopMode)
         val numericNoise = ((seed.hashCode() and 0xFF) % 5) + 1
         val cores = listOf(2, 4, 8)[(seed.hashCode() and 0x7FFFFFFF) % 3]
         val memoryGb = listOf(4, 8)[(seed.hashCode() and 0x7FFFFFFF) % 2]
@@ -113,10 +165,10 @@ object PrivacyScripts {
                     try {
                       if (!window.__osFingerprintGuardInstalled) {
                         window.__osFingerprintGuardInstalled = true;
-                        Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => $cores });
-                        Object.defineProperty(navigator, 'deviceMemory', { get: () => $memoryGb });
-                        Object.defineProperty(navigator, 'platform', { get: () => '${profile.platform}' });
-                        Object.defineProperty(navigator, 'doNotTrack', { get: () => '1' });
+                        Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => $cores, configurable: true });
+                        Object.defineProperty(navigator, 'deviceMemory', { get: () => $memoryGb, configurable: true });
+                        Object.defineProperty(navigator, 'platform', { get: () => '${profile.platform}', configurable: true });
+                        Object.defineProperty(navigator, 'doNotTrack', { get: () => '1', configurable: true });
 
                         const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
                         HTMLCanvasElement.prototype.toDataURL = function() {
@@ -144,6 +196,44 @@ object PrivacyScripts {
                         if (typeof WebGL2RenderingContext !== 'undefined' && WebGL2RenderingContext.prototype && WebGL2RenderingContext.prototype.getParameter) {
                           WebGL2RenderingContext.prototype.getParameter = spoofGetParam(WebGL2RenderingContext.prototype.getParameter);
                         }
+                      }
+                    } catch (e) {}
+                    """.trimIndent()
+                )
+            }
+            if (isDesktopMode) {
+                append(
+                    """
+                    try {
+                      if (!window.__osDesktopModeInstalled) {
+                        window.__osDesktopModeInstalled = true;
+                        const applyDesktopViewport = function() {
+                          try {
+                            const head = document.head || document.getElementsByTagName('head')[0] || document.documentElement;
+                            if (!head) return;
+                            const metas = document.querySelectorAll('meta[name="viewport"]');
+                            let meta = metas && metas.length > 0 ? metas[0] : null;
+                            if (!meta) {
+                              meta = document.createElement('meta');
+                              meta.setAttribute('name', 'viewport');
+                              head.appendChild(meta);
+                            }
+                            meta.setAttribute('content', 'width=1280, initial-scale=0.35, minimum-scale=0.2, maximum-scale=5.0, user-scalable=yes');
+                            for (let i = 1; i < metas.length; i++) {
+                              if (metas[i] && metas[i].parentNode) metas[i].parentNode.removeChild(metas[i]);
+                            }
+                          } catch (_) {}
+                        };
+                        applyDesktopViewport();
+                        if (document.readyState === 'loading') {
+                          document.addEventListener('DOMContentLoaded', applyDesktopViewport, { once: true });
+                        }
+                        try {
+                          Object.defineProperty(navigator, 'platform', { get: () => '${profile.platform}', configurable: true });
+                        } catch (_) {}
+                        try {
+                          Object.defineProperty(navigator, 'maxTouchPoints', { get: () => 0, configurable: true });
+                        } catch (_) {}
                       }
                     } catch (e) {}
                     """.trimIndent()
@@ -254,6 +344,9 @@ object PrivacyScripts {
 
                         const skipYouTubeAdTick = function() {
                           try {
+                            if (document.hidden && !window.__osAppInBackground) {
+                              return;
+                            }
                             if (/^\/shorts(\/|$)/i.test(location.pathname || '')) {
                               return;
                             }
@@ -298,7 +391,7 @@ object PrivacyScripts {
                             }
                           } catch (_) {}
                         };
-                        setInterval(skipYouTubeAdTick, 350);
+                        setInterval(skipYouTubeAdTick, 700);
                         skipYouTubeAdTick();
                       }
                     } catch (e) {}
@@ -700,9 +793,15 @@ object PrivacyScripts {
                         }, true);
 
                         const syncPlayingMediaNow = function() {
-                          dismissContinueWatchingDialogs();
-                          const shortsForeground = isShortsRoute() && !window.__osAppInBackground;
                           const list = document.querySelectorAll('video, audio');
+                          if (!list || list.length === 0) {
+                            return;
+                          }
+                          const host = (location.hostname || '').toLowerCase();
+                          if (host.indexOf('youtube.com') !== -1 || host.indexOf('youtu.be') !== -1) {
+                            dismissContinueWatchingDialogs();
+                          }
+                          const shortsForeground = isShortsRoute() && !window.__osAppInBackground;
                           let anyPlaying = false;
                           for (let i = 0; i < list.length; i++) {
                             const m = list[i];
@@ -724,7 +823,7 @@ object PrivacyScripts {
                           }
                         };
                         syncPlayingMediaNow();
-                        setInterval(syncPlayingMediaNow, 1500);
+                        setInterval(syncPlayingMediaNow, 2000);
 
                         window.__osBgMediaResumeIfNeeded = function() {
                           if (!window.__osBgMediaEnabled || window.__osUserExplicitlyPaused || window.__osNativePaused) return;
